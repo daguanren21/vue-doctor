@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { scanDoctorSource } from './source-analysis.js'
+import { DoctorSourceWorkspace } from './source-workspace.js'
 
 const directories: string[] = []
 afterEach(async () => {
@@ -99,6 +100,29 @@ describe('Doctor source analysis', () => {
     expect(second.source).toEqual(first.source)
     expect(changed).toMatchObject({ cacheHits: 0, cacheMisses: 1, parallel: false })
     expect(changed.source).not.toEqual(first.source)
+  })
+
+  test('disk hits do not evict an unread resident target and force it to be parsed again', async ({ onTestFinished }) => {
+    const root = await createTemporaryDirectory('vue-doctor-cache-working-set-')
+    const cacheDirectory = await createTemporaryDirectory('vue-doctor-working-set-disk-')
+    const coldFiles = Array.from({ length: 80 }, (_, i) => join(root, `Cold${i}.vue`))
+    const resident = join(root, 'Resident.vue')
+    const files = [...coldFiles, resident]
+    await Promise.all(files.map(file => writeFile(file, '<template><Field /></template>')))
+    await scanDoctorSource({ targetFiles: { root, files: coldFiles, issues: [] }, cacheDirectory })
+
+    const workspace = new DoctorSourceWorkspace({ maxEntries: 1 })
+    onTestFinished(() => workspace.close())
+    // Keep the last target in memory only; the other targets must come from disk.
+    await scanDoctorSource({
+      targetFiles: { root, files: [resident], issues: [] },
+      workspace,
+      cacheDirectory: await createTemporaryDirectory('vue-doctor-resident-only-')
+    })
+    const scan = await scanDoctorSource({ targetFiles: { root, files, issues: [] }, cacheDirectory, workspace })
+    expect(scan.source.components.map(usage => usage.file)).toEqual(files)
+    expect(scan.cacheMisses).toBe(0)
+    expect(workspace.getStats()).toMatchObject({ factCacheHits: 1, parseCount: 1, factCacheEntries: 1 })
   })
 
   test('keeps an explicit empty scope complete and reports invalid scopes separately', async () => {

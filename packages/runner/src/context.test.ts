@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { describe, expect, test } from 'vitest'
@@ -140,6 +140,58 @@ createApp(App).use(SecondUi).mount('#second')
     expect(result.applicationIds[legacyApp]).not.toBe(result.applicationIds[modernApp])
     expect(result.projectContext.applications).toHaveLength(3)
     expect(new Set(result.projectContext.applications.map((application) => application.id)).size).toBe(3)
+  })
+
+  test('refreshes nested package ownership and installed versions between scans', async ({ onTestFinished }) => {
+    const root = await mkdtemp(join(tmpdir(), 'vue-doctor-context-manifest-changes-'))
+    onTestFinished(() => rm(root, { recursive: true, force: true }))
+    const left = join(root, 'packages/left')
+    const right = join(root, 'packages/right')
+    const leftFile = join(left, 'src/left.ts')
+    const rightFile = join(right, 'src/right.ts')
+    for (const directory of [left, right]) await mkdir(join(directory, 'src'), { recursive: true })
+    for (const file of [leftFile, rightFile]) await writeFile(file, 'export {}')
+    await writeJson(join(root, 'package.json'), { dependencies: { vue: '^3.4.0' } })
+    await installPackage(root, 'vue', '3.4.0')
+
+    const scan = async () => {
+      const targetFiles = await discoverTargetFiles({ root })
+      const { projectContext } = await buildProjectContext({ root, targetFiles })
+      return projectContext.packages.map((pkg) => [pkg.root, pkg.inventory.vue?.installedVersion, pkg.targetFiles])
+    }
+    expect(await scan()).toEqual([[root, '3.4.0', [leftFile, rightFile]]])
+
+    await writeJson(join(left, 'package.json'), { name: 'left' })
+    await installPackage(root, 'vue', '3.4.1')
+    expect(await scan()).toEqual([[root, '3.4.1', [rightFile]], [left, undefined, [leftFile]]])
+
+    await rename(join(left, 'package.json'), join(right, 'package.json'))
+    expect(await scan()).toEqual([[root, '3.4.1', [leftFile]], [right, undefined, [rightFile]]])
+
+    const movedFile = join(right, 'src/left.ts')
+    await rename(leftFile, movedFile)
+    await unlink(join(right, 'package.json'))
+    expect(await scan()).toEqual([[root, '3.4.1', [movedFile, rightFile]]])
+  })
+
+  test('falls back to the scan root instead of using a parent or outside package', async ({ onTestFinished }) => {
+    const workspace = await mkdtemp(join(tmpdir(), 'vue-doctor-context-root-boundary-'))
+    onTestFinished(() => rm(workspace, { recursive: true, force: true }))
+    const root = join(workspace, 'app')
+    const outside = join(workspace, 'app-sibling')
+    await mkdir(join(root, 'src'), { recursive: true })
+    await mkdir(outside)
+    await writeJson(join(workspace, 'package.json'), { name: 'parent' })
+    await writeJson(join(outside, 'package.json'), { name: 'outside' })
+    const insideFile = join(root, 'src/inside.ts')
+    const outsideFile = join(outside, 'outside.ts')
+    for (const file of [insideFile, outsideFile]) await writeFile(file, 'export {}')
+
+    const targetFiles = { root, files: [insideFile, outsideFile], issues: [] }
+    const { projectContext } = await buildProjectContext({ root, targetFiles })
+    expect(projectContext.packages.map((pkg) => [pkg.root, pkg.targetFiles])).toEqual([
+      [root, [outsideFile, insideFile]]
+    ])
   })
 
   test('keeps unresolved aliases and missing application ownership auditable', async () => {

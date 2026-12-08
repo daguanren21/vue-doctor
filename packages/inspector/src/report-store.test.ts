@@ -72,10 +72,35 @@ describe('InspectorReportStore', () => {
     expect(exported.diagnostics[0].evidence).toHaveLength(10_003)
     expect(exported.suppressionAudit[0].diagnostics).toHaveLength(10_003)
   })
+  test('pages unfiltered findings in report order through and beyond the end', () => {
+    const ids = ['z', 'b', 'y', 'a', 'x']
+    const store = new InspectorReportStore({ initialReport: report('/workspace', ids.map(id => diagnostic({ id }))) })
+    const snapshotId = store.getSnapshot().snapshotId
+    for (const [offset, expected] of [[0, ['z', 'b']], [2, ['y', 'a']], [4, ['x']], [5, []], [8, []]] as const) {
+      const page = store.queryFindings({ snapshotId, offset, limit: 2, query: '  ', includeSuggestions: true })
+      expect(page).toMatchObject({ snapshotId, offset, limit: 2, total: 5 })
+      expect(page.items.map(item => item.id)).toEqual(expected)
+    }
+  })
+
+  test('distinguishes absent filters from empty and restrictive filters', () => {
+    const store = new InspectorReportStore({ initialReport: report('/workspace', [
+      diagnostic({ id: 'first' }), diagnostic({ id: 'second', severity: 'error' })
+    ]) })
+    const snapshotId = store.getSnapshot().snapshotId
+    expect(store.queryFindings({ snapshotId, severity: 'error' })).toMatchObject({ total: 1, items: [{ id: 'second' }] })
+    for (const key of ['domain', 'rule', 'package', 'source', 'file'] as const) {
+      expect(store.queryFindings({ snapshotId, [key]: '' })).toMatchObject({ total: 0, items: [] })
+    }
+    for (const key of ['severity', 'confidence'] as const) {
+      expect(() => store.queryFindings({ snapshotId, [key]: [] })).toThrowError(expect.objectContaining({ code: 'invalid-request' }))
+    }
+  })
+
   test('keeps cached query projections immutable between callers', () => {
     const store = new InspectorReportStore({ initialReport: report('/workspace', [diagnostic({ message: 'original' })]) })
     const snapshotId = store.getSnapshot().snapshotId
-    const first = store.queryFindings({ snapshotId }).items[0]!
+    const first = store.queryFindings({ snapshotId }).items.pop()!
     expect(Object.isFrozen(first)).toBe(true)
     expect(() => { first.message = 'mutated' }).toThrow()
     expect(store.queryFindings({ snapshotId }).items[0]!.message).toBe('original')
@@ -215,6 +240,7 @@ describe('InspectorReportStore', () => {
 
     expect(result.snapshotId).not.toBe(oldId)
     expect(() => store.queryFindings({ snapshotId: oldId })).toThrowError(expect.objectContaining({ code: 'stale-snapshot' }))
+    expect(store.queryFindings({ snapshotId: store.getSnapshot().snapshotId })).toMatchObject({ total: 1, items: [{ ruleCode: 'fixture/new' }] })
   })
 
   test('coalesces concurrent runs into one host callback', async () => {

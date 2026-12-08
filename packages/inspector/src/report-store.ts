@@ -51,6 +51,7 @@ import type {
   InspectorFindingDetail,
   InspectorFindingSummary,
   InspectorPage,
+  InspectorQueryBase,
   InspectorReviewAgent,
   InspectorReviewPairing,
   PrepareInspectorReviewSessionRequest,
@@ -348,8 +349,16 @@ export class InspectorReportStore {
       indexedValue(indexes.source, request.source),
       indexedValue(indexes.file, request.file)
     ].filter((group): group is readonly number[] => group !== undefined)
+    if (candidateGroups.length === 0 && !query && request.includeSuggestions !== false) {
+      const findings = this.snapshot.findings
+      return readPage(this.snapshot.id, findings.length, request, (start, end) => {
+        const items: InspectorFindingSummary[] = []
+        for (let index = start; index < end; index++) items.push(findings[index]!.summary)
+        return items
+      })
+    }
     const candidates = candidateGroups.length > 0
-      ? [...candidateGroups.reduce((smallest, group) => group.length < smallest.length ? group : smallest)]
+      ? candidateGroups.reduce((smallest, group) => group.length < smallest.length ? group : smallest)
       : this.snapshot.findings.map((_, index) => index)
     const filtered = candidates.filter((index) => {
       const summary = this.snapshot.findings[index]!.summary
@@ -1188,10 +1197,17 @@ function cloneLocation(location: NonNullable<Diagnostic['primaryLocation']>): No
   }
 }
 
-function page<T>(snapshotId: string, items: T[], request: { offset?: number; limit?: number }): InspectorPage<T> {
-  const offset = request.offset ?? 0
-  const limit = request.limit ?? 100
-  return { snapshotId, offset, limit, total: items.length, items: items.slice(offset, offset + limit) }
+function page<T>(snapshotId: string, items: T[], request: InspectorQueryBase): InspectorPage<T> {
+  return readPage(snapshotId, items.length, request, (start, end) => items.slice(start, end))
+}
+
+function readPage<T>(
+  snapshotId: string,
+  total: number,
+  { offset = 0, limit = 100 }: InspectorQueryBase,
+  readItems: (start: number, end: number) => T[]
+): InspectorPage<T> {
+  return { snapshotId, offset, limit, total, items: readItems(offset, Math.min(offset + limit, total)) }
 }
 
 function normalizedQuery(query?: string): string | undefined {
