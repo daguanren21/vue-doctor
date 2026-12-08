@@ -2,7 +2,7 @@ import type { DoctorRuleCheck, DoctorRuleDefinition, DoctorRulePackReport } from
 import type { CoverageStatus, Diagnostic, SkippedCheck } from './types.js'
 
 export const doctorDiagnosticDomains = [
-  'component-library', 'styles', 'interaction', 'vue', 'vite', 'conventions', 'unclassified'
+  'component-library', 'styles', 'interaction', 'vue', 'typescript', 'vite', 'conventions', 'unclassified'
 ] as const
 
 export type DoctorDiagnosticDomain = typeof doctorDiagnosticDomains[number]

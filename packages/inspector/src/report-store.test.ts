@@ -383,11 +383,492 @@ describe('InspectorReportStore', () => {
     expect(editorLaunches).toBe(1)
   })
 
+  test('pairs one exact Agent session and wakes its bounded review wait', async () => {
+    const initial = verifiableReport('/workspace', [diagnostic({ file: '/workspace/App.vue' })])
+    const store = new InspectorReportStore({ initialReport: initial, run: async () => initial })
+    const pairing = store.prepareReviewSession()
+    expect(pairing.code).toMatch(/^vdp1:[A-Za-z0-9_-]{24}$/)
+    const binding = store.bindReviewSession({ code: pairing.code, agent: 'codex' })
+    expect(binding.token).toMatch(/^vdt1:[A-Za-z0-9_-]{43}$/)
+    expect(() => store.bindReviewSession({ code: pairing.code, agent: 'codex' }))
+      .toThrowError(expect.objectContaining({ code: 'review-unauthorized' }))
+
+    const waiting = store.waitForReviewTask({ token: binding.token, timeoutMs: 1_000 })
+    expect(store.getReviewState()).toMatchObject({ session: { agent: 'codex', waiting: true }, tasks: [] })
+    const snapshot = store.getSnapshot()
+    const finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    const submitted = store.submitReview({ bindingId: binding.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'fix' })
+    const claimed = await waiting
+
+    expect(claimed).toMatchObject({ id: submitted.id, status: 'running', findings: [{ id: finding.id }] })
+    expect(store.getReviewState()).toMatchObject({ session: { agent: 'codex', waiting: false } })
+    expect(store.submitReview({ bindingId: binding.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'fix' }).id).toBe(submitted.id)
+    await expect(store.waitForReviewTask({ token: binding.token, timeoutMs: 0 })).resolves.toMatchObject({ id: submitted.id, status: 'running' })
+    expect(() => store.cancelReview({ id: submitted.id })).toThrowError(expect.objectContaining({ code: 'review-conflict' }))
+    expect(store.cancelReview({ id: submitted.id, abandon: true })).toMatchObject({
+      status: 'cancelled',
+      result: expect.stringContaining('Agent may still be working')
+    })
+  })
+
+  test('keeps queued tasks bound to their original session across an explicit rebind', async () => {
+    const initial = verifiableReport('/workspace', [diagnostic({ file: '/workspace/App.vue' })])
+    const store = new InspectorReportStore({ initialReport: initial, run: async () => initial })
+    const firstCode = store.prepareReviewSession()
+    const first = store.bindReviewSession({ code: firstCode.code, agent: 'codex' })
+    const snapshot = store.getSnapshot()
+    const finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    const task = store.submitReview({ bindingId: first.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'fix' })
+    const secondCode = store.prepareReviewSession()
+    const second = store.bindReviewSession({ code: secondCode.code, agent: 'opencode' })
+
+    await expect(store.waitForReviewTask({ token: second.token, timeoutMs: 0 })).resolves.toBeUndefined()
+    await expect(store.waitForReviewTask({ token: first.token, timeoutMs: 0 })).resolves.toMatchObject({ id: task.id, status: 'running' })
+    expect(store.getReviewState().session).toEqual({ id: second.id, agent: 'opencode', waiting: false })
+    expect(() => store.submitReview({ bindingId: first.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'fix' }))
+      .toThrowError(expect.objectContaining({ code: 'review-conflict' }))
+    const completed = await store.completeReviewTask({ token: first.token, id: task.id })
+    await expect(store.completeReviewTask({ token: first.token, id: task.id })).resolves.toEqual(completed)
+    expect(() => store.waitForReviewTask({ token: first.token, timeoutMs: 25_000 }))
+      .toThrowError(expect.objectContaining({ code: 'review-unauthorized' }))
+  })
+
+  test('replacing an idle binding wakes its waiter and retires the old token', async () => {
+    const store = new InspectorReportStore({ initialReport: report('/workspace') })
+    const previous = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'omp' })
+    const waiting = store.waitForReviewTask({ token: previous.token, timeoutMs: 30_000 })
+    const current = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'codex' })
+    await expect(waiting).resolves.toBeUndefined()
+    expect(() => store.waitForReviewTask({ token: previous.token, timeoutMs: 0 }))
+      .toThrowError(expect.objectContaining({ code: 'review-unauthorized' }))
+    expect(store.getReviewState().session).toEqual({ id: current.id, agent: 'codex', waiting: false })
+    store.close()
+  })
+
+  test('coordinates replacement pairing across tabs and requires the current code to rotate or cancel', () => {
+    let now = new Date('2026-12-03T00:00:00.000Z')
+    const initial = verifiableReport('/workspace', [diagnostic({ file: '/workspace/App.vue' })])
+    const store = new InspectorReportStore({ initialReport: initial, now: () => now })
+    const first = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'codex' })
+    const snapshot = store.getSnapshot()
+    const finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    const pending = store.prepareReviewSession()
+
+    expect(store.getReviewState()).toMatchObject({ pairingPending: true, session: { id: first.id } })
+    expect(() => store.prepareReviewSession())
+      .toThrowError(expect.objectContaining({ code: 'review-conflict' }))
+    expect(() => store.prepareReviewSession({ code: 'vdp1:0123456789abcdefghijklmn' }))
+      .toThrowError(expect.objectContaining({ code: 'review-conflict' }))
+    expect(() => store.submitReview({ bindingId: first.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'fix' }))
+      .toThrowError(expect.objectContaining({ code: 'review-conflict' }))
+
+    const rotated = store.prepareReviewSession({ code: pending.code })
+    expect(rotated.code).not.toBe(pending.code)
+    expect(() => store.cancelReviewPairing({ code: pending.code }))
+      .toThrowError(expect.objectContaining({ code: 'review-conflict' }))
+    store.cancelReviewPairing({ code: rotated.code })
+    expect(store.getReviewState().pairingPending).toBe(false)
+    expect(() => store.submitReview({ bindingId: first.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'fix' })).not.toThrow()
+
+    const expiring = store.prepareReviewSession()
+    now = new Date('2026-12-03T00:06:00.000Z')
+    expect(store.getReviewState().pairingPending).toBe(false)
+    expect(() => store.cancelReviewPairing({ code: expiring.code }))
+      .toThrowError(expect.objectContaining({ code: 'review-conflict' }))
+    store.close()
+  })
+
+  test('refuses stale queued work and verifies fixes conservatively', async () => {
+    const file = '/workspace/App.vue'
+    let next = verifiableReport('/workspace', [diagnostic({ file, evidence: [{ kind: 'source', file, line: 9 }] })])
+    const store = new InspectorReportStore({
+      initialReport: verifiableReport('/workspace', [diagnostic({ file, evidence: [{ kind: 'source', file, line: 3 }] })]),
+      run: async () => next
+    })
+    const pairing = store.prepareReviewSession()
+    const binding = store.bindReviewSession({ code: pairing.code, agent: 'omp' })
+    let snapshot = store.getSnapshot()
+    let finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    const staleTask = store.submitReview({ bindingId: binding.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'fix' })
+    await store.run({ snapshotId: snapshot.snapshotId })
+    await expect(store.waitForReviewTask({ token: binding.token, timeoutMs: 0 })).resolves.toBeUndefined()
+    expect(store.getReviewState().tasks.find(task => task.id === staleTask.id)).toMatchObject({ status: 'needs-review', result: expect.stringContaining('snapshot changed') })
+
+    snapshot = store.getSnapshot()
+    finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    let submitted = store.submitReview({ bindingId: binding.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'fix' })
+    await store.waitForReviewTask({ token: binding.token, timeoutMs: 0 })
+    await expect(store.completeReviewTask({ token: binding.token, id: submitted.id, result: 'Moved code while editing.' }))
+      .resolves.toMatchObject({ status: 'needs-review', result: expect.stringContaining('rule and file pair remains') })
+    expect(store.cancelReview({ id: submitted.id })).toMatchObject({ status: 'cancelled' })
+
+    snapshot = store.getSnapshot()
+    finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    submitted = store.submitReview({ bindingId: binding.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'fix' })
+    await store.waitForReviewTask({ token: binding.token, timeoutMs: 0 })
+    next = verifiableReport('/workspace', [], 'partial')
+    await expect(store.completeReviewTask({ token: binding.token, id: submitted.id }))
+      .resolves.toMatchObject({ status: 'needs-review', result: expect.stringContaining('coverage is partial') })
+
+    const incompleteSnapshot = store.getSnapshot()
+    next = verifiableReport('/workspace', [diagnostic({ file })])
+    await store.run({ snapshotId: incompleteSnapshot.snapshotId })
+    snapshot = store.getSnapshot()
+    finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    submitted = store.submitReview({ bindingId: binding.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'fix' })
+    await store.waitForReviewTask({ token: binding.token, timeoutMs: 0 })
+    next = verifiableReport('/workspace', [])
+    await expect(store.completeReviewTask({ token: binding.token, id: submitted.id }))
+      .resolves.toMatchObject({ status: 'fixed', result: expect.stringContaining('executed the selected rules') })
+  })
+
+  test('records non-problem review without suppressing the diagnostic', async () => {
+    const initial = verifiableReport('/workspace', [diagnostic({ file: '/workspace/App.vue' })])
+    let runs = 0
+    const store = new InspectorReportStore({ initialReport: initial, run: async () => { runs++; return initial } })
+    const pairing = store.prepareReviewSession()
+    const binding = store.bindReviewSession({ code: pairing.code, agent: 'qoder' })
+    const snapshot = store.getSnapshot()
+    const finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    const task = store.submitReview({ bindingId: binding.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'not-a-problem' })
+    await store.waitForReviewTask({ token: binding.token, timeoutMs: 0 })
+    const completed = await store.completeReviewTask({ token: binding.token, id: task.id, result: 'Confirmed by the owning team.' })
+
+    expect(completed).toMatchObject({ status: 'reviewed', result: expect.stringContaining('CI gates remain unchanged') })
+    expect(runs).toBe(0)
+    expect(store.getSnapshot().counts.findings).toBe(1)
+    const request = { bindingId: binding.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'not-a-problem' } as const
+    expect(store.submitReview({ ...request, findingIds: [...request.findingIds] }).id).toBe(task.id)
+    expect(store.cancelReview({ id: task.id })).toMatchObject({ status: 'cancelled' })
+    const resubmitted = store.submitReview({ ...request, findingIds: [...request.findingIds] })
+    expect(resubmitted).toMatchObject({ status: 'queued' })
+    expect(resubmitted.id).not.toBe(task.id)
+  })
+
+  test('keeps captured task evidence readable across an unrelated rescan', async () => {
+    const file = '/workspace/App.vue'
+    const evidence = Array.from({ length: 25 }, (_, index) => ({ kind: 'source', file, line: index + 1, message: `Evidence ${index}` }))
+    const initial = verifiableReport('/workspace', [diagnostic({ file, evidence })])
+    const store = new InspectorReportStore({ initialReport: initial, run: async () => initial })
+    const binding = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'claude-code' })
+    const snapshot = store.getSnapshot()
+    const finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    const task = store.submitReview({ bindingId: binding.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'fix' })
+    await store.waitForReviewTask({ token: binding.token, timeoutMs: 0 })
+    await store.run({ snapshotId: snapshot.snapshotId })
+
+    const captured = store.getReviewFinding({ token: binding.token, taskId: task.id, findingId: finding.id, evidenceOffset: 20, evidenceLimit: 20 })
+    expect(captured).toMatchObject({ snapshotId: snapshot.snapshotId, evidenceOffset: 20, evidenceTotal: 25 })
+    expect(captured.evidence.map(item => item.message)).toEqual(['Evidence 20', 'Evidence 21', 'Evidence 22', 'Evidence 23', 'Evidence 24'])
+    await store.completeReviewTask({ token: binding.token, id: task.id })
+    expect(() => store.getReviewFinding({ token: binding.token, taskId: task.id, findingId: finding.id }))
+      .toThrowError(expect.objectContaining({ code: 'review-unavailable' }))
+  })
+
+  test('does not call an applied suppression a source fix', async () => {
+    const file = '/workspace/App.vue'
+    const original = diagnostic({ file, evidence: [{ kind: 'source', file, line: 3 }] })
+    const initial = verifiableReport('/workspace', [original])
+    const suppressed = verifiableReport('/workspace', [])
+    suppressed.suppressionAudit = [{
+      status: 'applied',
+      ruleCode: original.code,
+      reason: 'Accepted exception',
+      directive: {
+        text: 'vue-doctor-disable-next-line fixture/rule -- Accepted exception',
+        location: { file, precision: 'line', start: { line: 1 } },
+        mode: 'next-line'
+      },
+      diagnostics: [original]
+    }]
+    const store = new InspectorReportStore({ initialReport: initial, run: async () => suppressed })
+    const binding = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'codex' })
+    const snapshot = store.getSnapshot()
+    const finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    const task = store.submitReview({ bindingId: binding.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'fix' })
+    await store.waitForReviewTask({ token: binding.token, timeoutMs: 0 })
+
+    await expect(store.completeReviewTask({ token: binding.token, id: task.id }))
+      .resolves.toMatchObject({ status: 'needs-review', result: expect.stringContaining('suppressed') })
+  })
+
+  test('does not call a finding shifted by its new suppression directive fixed', async () => {
+    const file = '/workspace/App.vue'
+    const selected = diagnostic({ file, evidence: [{ kind: 'source', file, line: 3 }] })
+    const shifted = diagnostic({ file, evidence: [{ kind: 'source', file, line: 4 }] })
+    const after = verifiableReport('/workspace', [])
+    after.suppressionAudit = [{
+      status: 'applied', ruleCode: shifted.code, reason: 'Accepted occurrence',
+      directive: { text: 'vue-doctor-disable-next-line fixture/rule -- Accepted occurrence', mode: 'next-line', location: { file, precision: 'line', start: { line: 3 } } },
+      diagnostics: [shifted]
+    }]
+    const store = new InspectorReportStore({ initialReport: verifiableReport('/workspace', [selected]), run: async () => after })
+    const binding = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'codex' })
+    const snapshot = store.getSnapshot()
+    const finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    const task = store.submitReview({ bindingId: binding.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'fix' })
+    await store.waitForReviewTask({ token: binding.token, timeoutMs: 0 })
+
+    await expect(store.completeReviewTask({ token: binding.token, id: task.id }))
+      .resolves.toMatchObject({ status: 'needs-review', result: expect.stringContaining('suppressed') })
+  })
+
+  test('remaps reviewed non-problems after line movement and flags semantic ambiguity', async () => {
+    const file = '/workspace/App.vue'
+    let next = verifiableReport('/workspace', [diagnostic({ file, evidence: [{ kind: 'source', file, line: 9, message: 'same evidence' }] })])
+    const store = new InspectorReportStore({
+      initialReport: verifiableReport('/workspace', [diagnostic({ file, evidence: [{ kind: 'source', file, line: 3, message: 'same evidence' }] })]),
+      run: async () => next
+    })
+    const binding = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'codex' })
+    let snapshot = store.getSnapshot()
+    let finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    let task = store.submitReview({ bindingId: binding.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'not-a-problem' })
+    await store.waitForReviewTask({ token: binding.token, timeoutMs: 0 })
+    await store.completeReviewTask({ token: binding.token, id: task.id })
+    await store.run({ snapshotId: snapshot.snapshotId })
+
+    snapshot = store.getSnapshot()
+    finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    expect(store.getReviewState()).toMatchObject({ reviewedFindingIds: [finding.id] })
+
+    next = verifiableReport('/workspace', [])
+    await store.run({ snapshotId: snapshot.snapshotId })
+    snapshot = store.getSnapshot()
+    next = verifiableReport('/workspace', [diagnostic({ file, evidence: [{ kind: 'source', file, line: 20, message: 'same evidence' }] })])
+    await store.run({ snapshotId: snapshot.snapshotId })
+    snapshot = store.getSnapshot()
+    finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    expect(store.getReviewState().reviewedFindingIds).not.toContain(finding.id)
+
+    const ambiguousInitial = [
+      diagnostic({ file, evidence: [{ kind: 'source', file, line: 12, message: 'duplicate evidence' }] }),
+      diagnostic({ file, evidence: [{ kind: 'source', file, line: 14, message: 'duplicate evidence' }] })
+    ]
+    next = verifiableReport('/workspace', ambiguousInitial)
+    await store.run({ snapshotId: snapshot.snapshotId })
+    snapshot = store.getSnapshot()
+    finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    task = store.submitReview({ bindingId: binding.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'not-a-problem' })
+    await store.waitForReviewTask({ token: binding.token, timeoutMs: 0 })
+    await store.completeReviewTask({ token: binding.token, id: task.id })
+    next = verifiableReport('/workspace', [
+      diagnostic({ file, evidence: [{ kind: 'source', file, line: 16, message: 'duplicate evidence' }] }),
+      diagnostic({ file, evidence: [{ kind: 'source', file, line: 18, message: 'duplicate evidence' }] })
+    ])
+    await store.run({ snapshotId: snapshot.snapshotId })
+    expect(store.getReviewState().tasks.find(item => item.id === task.id)).toMatchObject({ reviewAmbiguous: true })
+    expect(store.getReviewState().reviewedFindingIds).not.toEqual(expect.arrayContaining(
+      store.queryFindings({ snapshotId: store.getSnapshot().snapshotId }).items.map(item => item.id)
+    ))
+  })
+
+  test('maps a non-problem completed after an unrelated rescan to the current finding', async () => {
+    const file = '/workspace/App.vue'
+    const moved = verifiableReport('/workspace', [diagnostic({ file, evidence: [{ kind: 'source', file, line: 9, message: 'same evidence' }] })])
+    const store = new InspectorReportStore({
+      initialReport: verifiableReport('/workspace', [diagnostic({ file, evidence: [{ kind: 'source', file, line: 3, message: 'same evidence' }] })]),
+      run: async () => moved
+    })
+    const binding = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'codex' })
+    const initial = store.getSnapshot()
+    const finding = store.queryFindings({ snapshotId: initial.snapshotId }).items[0]!
+    const task = store.submitReview({ bindingId: binding.id, snapshotId: initial.snapshotId, findingIds: [finding.id], action: 'not-a-problem' })
+    await store.waitForReviewTask({ token: binding.token, timeoutMs: 0 })
+    await store.run({ snapshotId: initial.snapshotId })
+    await store.completeReviewTask({ token: binding.token, id: task.id })
+
+    const current = store.getSnapshot()
+    const movedFinding = store.queryFindings({ snapshotId: current.snapshotId }).items[0]!
+    expect(store.getReviewState().reviewedFindingIds).toEqual([movedFinding.id])
+  })
+
+  test('keeps active reviews when the bounded completed history rolls over', async () => {
+    const initial = verifiableReport('/workspace', [diagnostic({ file: '/workspace/App.vue' })])
+    const store = new InspectorReportStore({ initialReport: initial })
+    const first = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'codex' })
+    const { snapshotId } = store.getSnapshot()
+    const finding = store.queryFindings({ snapshotId }).items[0]!
+    const active = store.submitReview({ bindingId: first.id, snapshotId, findingIds: [finding.id], action: 'fix' })
+    const { id: bindingId, token } = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'opencode' })
+
+    for (let index = 0; index < 52; index++) {
+      const task = store.submitReview({ bindingId, snapshotId, findingIds: [finding.id], action: 'not-a-problem', note: `Review ${index}` })
+      await store.waitForReviewTask({ token, timeoutMs: 0 })
+      await store.completeReviewTask({ token, id: task.id })
+    }
+
+    const { tasks } = store.getReviewState()
+    expect(tasks).toHaveLength(51)
+    expect(tasks[0]).toMatchObject({ id: active.id, status: 'queued' })
+    expect(tasks[1]).toMatchObject({ status: 'reviewed', findingCount: 1 })
+    expect(tasks.at(-1)).toMatchObject({ status: 'reviewed', findingCount: 1 })
+    expect(Buffer.byteLength(JSON.stringify(store.getReviewState()))).toBeLessThan(128 * 1024)
+    store.cancelReview({ id: active.id })
+    const history = store.getReviewState().tasks
+    expect(history).toHaveLength(50)
+    expect(history.at(-1)).toMatchObject({ id: active.id, status: 'cancelled' })
+    expect(history.some(task => task.id === tasks[1]!.id)).toBe(false)
+  })
+
+  test('keeps browser review state compact for maximum finding batches', async () => {
+    const diagnostics = Array.from({ length: 100 }, (_, index) => diagnostic({
+      id: `vd1:${String(index).padStart(32, '0')}`,
+      file: `/workspace/File-${index}.vue`,
+      message: `Large finding ${index} ${'x'.repeat(2_000)}`
+    }))
+    const store = new InspectorReportStore({ initialReport: verifiableReport('/workspace', diagnostics) })
+    const binding = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'codex' })
+    const { snapshotId } = store.getSnapshot()
+    const findingIds = store.queryFindings({ snapshotId, limit: 100 }).items.map(item => item.id)
+
+    for (let index = 0; index < 50; index++) {
+      const task = store.submitReview({
+        bindingId: binding.id,
+        snapshotId,
+        findingIds,
+        action: 'not-a-problem',
+        note: `Review ${index}`
+      })
+      await store.waitForReviewTask({ token: binding.token, timeoutMs: 0 })
+      await store.completeReviewTask({ token: binding.token, id: task.id, result: 'Reviewed.' })
+    }
+
+    const state = store.getReviewState()
+    expect(state.tasks).toHaveLength(50)
+    expect(state.tasks.every(task => task.findingCount === 100 && !('findings' in task) && !('note' in task))).toBe(true)
+    expect(state.reviewedFindingIds).toHaveLength(100)
+    expect(Buffer.byteLength(JSON.stringify(state))).toBeLessThan(128 * 1024)
+    expect(JSON.stringify(state)).not.toContain('Large finding')
+  })
+
+  test('bounds active review tasks before retaining more task evidence', () => {
+    let next = verifiableReport('/workspace', [diagnostic({ file: '/workspace/App.vue', message: 'next generation' })])
+    const store = new InspectorReportStore({
+      initialReport: verifiableReport('/workspace', [diagnostic({ file: '/workspace/App.vue' })]),
+      run: async () => next
+    })
+    const binding = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'codex' })
+    const { snapshotId } = store.getSnapshot()
+    const finding = store.queryFindings({ snapshotId }).items[0]!
+    for (let index = 0; index < 20; index++) {
+      store.submitReview({ bindingId: binding.id, snapshotId, findingIds: [finding.id], action: 'fix', note: `Task ${index}` })
+    }
+    expect(() => store.submitReview({ bindingId: binding.id, snapshotId, findingIds: [finding.id], action: 'fix', note: 'Task 20' }))
+      .toThrowError(expect.objectContaining({ code: 'review-unavailable' }))
+    return store.run({ snapshotId }).then(() => {
+      const current = store.getSnapshot()
+      const currentFinding = store.queryFindings({ snapshotId: current.snapshotId }).items[0]!
+      expect(store.getReviewState().tasks.filter(task => task.status === 'needs-review')).toHaveLength(20)
+      expect(() => store.submitReview({
+        bindingId: binding.id,
+        snapshotId: current.snapshotId,
+        findingIds: [currentFinding.id],
+        action: 'fix'
+      })).not.toThrow()
+    })
+  })
+
+  test('shares retained finding evidence across tasks and releases it after the final task', () => {
+    const store = new InspectorReportStore({ initialReport: verifiableReport('/workspace', [diagnostic({
+      file: '/workspace/App.vue',
+      evidence: Array.from({ length: 25 }, (_, index) => ({ kind: 'source', file: '/workspace/App.vue', line: index + 1 }))
+    })]) })
+    const binding = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'codex' })
+    const { snapshotId } = store.getSnapshot()
+    const finding = store.queryFindings({ snapshotId }).items[0]!
+    const first = store.submitReview({ bindingId: binding.id, snapshotId, findingIds: [finding.id], action: 'fix', note: 'First' })
+    const second = store.submitReview({ bindingId: binding.id, snapshotId, findingIds: [finding.id], action: 'fix', note: 'Second' })
+    const queue = (store as unknown as { reviewQueue: { capturedDetails: Map<string, { references: number }> } }).reviewQueue
+
+    expect([...queue.capturedDetails.values()].map(item => item.references)).toEqual([2])
+    store.cancelReview({ id: first.id })
+    expect([...queue.capturedDetails.values()].map(item => item.references)).toEqual([1])
+    store.cancelReview({ id: second.id })
+    expect(queue.capturedDetails.size).toBe(0)
+  })
+
+  test.each([false, true])('verifies with a fresh scan after an earlier scan settles (failed: %s)', async failed => {
+    const file = '/workspace/App.vue'
+    let calls = 0
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    const initial = verifiableReport('/workspace', [diagnostic({ file })])
+    const resolved = verifiableReport('/workspace', [])
+    const store = new InspectorReportStore({
+      initialReport: initial,
+      run: async () => {
+        calls++
+        if (calls === 1) {
+          await blocked
+          if (failed) throw new Error('earlier scan failed')
+        }
+        return calls === 1 ? initial : resolved
+      }
+    })
+    const pairing = store.prepareReviewSession()
+    const binding = store.bindReviewSession({ code: pairing.code, agent: 'opencode' })
+    const snapshot = store.getSnapshot()
+    const finding = store.queryFindings({ snapshotId: snapshot.snapshotId }).items[0]!
+    const task = store.submitReview({ bindingId: binding.id, snapshotId: snapshot.snapshotId, findingIds: [finding.id], action: 'fix' })
+    await store.waitForReviewTask({ token: binding.token, timeoutMs: 0 })
+    const unrelatedScan = store.run({ snapshotId: snapshot.snapshotId })
+    const completion = store.completeReviewTask({ token: binding.token, id: task.id })
+    release()
+
+    if (failed) await expect(unrelatedScan).rejects.toThrow('earlier scan failed')
+    else await unrelatedScan
+    await expect(completion).resolves.toMatchObject({ status: 'fixed' })
+    expect(calls).toBe(2)
+  })
+
+  test('can retry an unresolved batch on the same snapshot without dismissing its history', async () => {
+    const initial = verifiableReport('/workspace', [diagnostic({ file: '/workspace/App.vue' })])
+    const after = verifiableReport('/workspace', [])
+    after.run!.target.files.push('Other.vue')
+    let ready = false
+    const store = new InspectorReportStore({ initialReport: initial, run: async () => {
+      if (!ready) throw new Error('Scan unavailable')
+      return after
+    } })
+    const binding = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'omp' })
+    const { snapshotId } = store.getSnapshot()
+    const finding = store.queryFindings({ snapshotId }).items[0]!
+    const request = { snapshotId, bindingId: binding.id, findingIds: [finding.id], action: 'fix' as const }
+    const batch = store.submitReview(request)
+    await store.waitForReviewTask({ token: binding.token })
+    await expect(store.completeReviewTask({ id: batch.id, token: binding.token })).resolves.toMatchObject({ status: 'needs-review' })
+    ready = true
+    const retry = store.submitReview(request)
+    expect(retry.id).not.toBe(batch.id)
+    await expect(store.waitForReviewTask({ token: binding.token, timeoutMs: 0 })).resolves.toMatchObject({ id: retry.id })
+    // One of two files was checked. The aggregate does not identify which one.
+    await expect(store.completeReviewTask({ id: retry.id, token: binding.token })).resolves.toMatchObject({ status: 'needs-review' })
+    store.close()
+  })
+
+  test('closing the Inspector stops a pending fix verification', async () => {
+    const initial = verifiableReport('/workspace', [diagnostic({ file: '/workspace/App.vue' })])
+    const store = new InspectorReportStore({ initialReport: initial, run: async () => initial })
+    const binding = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'omp' })
+    const { snapshotId } = store.getSnapshot()
+    const finding = store.queryFindings({ snapshotId }).items[0]!
+    const task = store.submitReview({ snapshotId, bindingId: binding.id, findingIds: [finding.id], action: 'fix' })
+    await store.waitForReviewTask({ token: binding.token })
+    const verification = store.completeReviewTask({ token: binding.token, id: task.id })
+    store.close()
+    await expect(verification).rejects.toMatchObject({ code: 'closed' })
+  })
+
   test('close is idempotent and rejects later reads and runs', async () => {
     const store = new InspectorReportStore({ initialReport: report('/workspace'), run: async () => report('/workspace') })
+    const pairing = store.prepareReviewSession()
+    const binding = store.bindReviewSession({ code: pairing.code, agent: 'codex' })
+    const waiting = store.waitForReviewTask({ token: binding.token, timeoutMs: 30_000 })
     store.close()
     store.close()
 
+    await expect(waiting).resolves.toBeUndefined()
     expect(() => store.getSnapshot()).toThrowError(expect.objectContaining({ code: 'closed' }))
     await expect(store.run()).rejects.toMatchObject({ code: 'closed' })
   })
@@ -423,6 +904,22 @@ function report(root: string, diagnostics: Diagnostic[] = []): DoctorReport {
     },
     diagnostics
   }
+}
+
+function verifiableReport(
+  root: string,
+  diagnostics: Diagnostic[],
+  coverageStatus: DoctorReport['coverage']['status'] = 'complete'
+): DoctorReport {
+  const input = report(root, diagnostics)
+  input.coverage.status = coverageStatus
+  input.coverage.source.status = coverageStatus
+  input.run = {
+    status: coverageStatus,
+    target: { mode: 'files', scopes: [], requestedFiles: ['App.vue'], files: ['App.vue'] }
+  }
+  input.checks = [{ ruleCode: 'fixture/rule', status: 'checked', files: 1 }]
+  return input
 }
 
 async function temporaryRoot(prefix: string): Promise<string> {

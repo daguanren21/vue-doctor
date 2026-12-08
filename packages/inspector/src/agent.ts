@@ -4,6 +4,8 @@ import type {
   InspectorCoverageItem,
   InspectorFindingDetail,
   InspectorFindingSummary,
+  InspectorReviewAgent,
+  InspectorReviewTask,
   InspectorRuleItem,
   InspectorSnapshot,
   GetAuditRequest,
@@ -24,6 +26,13 @@ Recommended workflow:
 3. Page through vue-doctor_list-findings, then call vue-doctor_get-finding and vue-doctor_get-source-context for selected finding IDs.
 4. Edit project files with your normal file tools. Vue Doctor MCP never writes source files.
 5. Call vue-doctor_rescan with the current snapshotId, then inspect the returned diff. If a stale-snapshot error is returned, call vue-doctor_get-overview and retry with the new snapshotId.
+
+Inspector review handoff:
+1. Enter the one-time pairing code from Inspector with vue-doctor_bind-review-session. Keep the returned token private to this Agent session.
+2. Call vue-doctor_wait-for-review-task with that token. It claims at most one task for this exact session and can wait for up to 30 seconds.
+3. The task always includes every selected finding ID. Its detail preview is bounded, so call vue-doctor_get-review-finding with the token, task ID, and remaining finding IDs before editing or deciding. This preserves the selected evidence across unrelated rescans.
+4. Apply the requested fix or review the selected findings. If you cannot continue, complete the task without changes so verification records it as unresolved. Call vue-doctor_complete-review-task with the task ID, token, and a concise result.
+5. Fix completion runs a fresh Doctor scan. A finding is marked fixed only when the report proves the same file and rule were checked with complete coverage.
 
 Rules and suppressions are available through vue-doctor_list-rules, vue-doctor_list-suppressions, and vue-doctor_get-suppression. Responses are intentionally bounded; use offsets to continue.`
 
@@ -195,6 +204,61 @@ export function registerVueDoctorAgent(context: DevframeNodeContext, store: Insp
       return { diff: scanDiff(store.getLastScanDiff()) }
     })
   })
+  tool({
+    id: 'vue-doctor:bind-review-session', title: 'Bind Inspector review session', safety: 'action', tags: ['vue', 'diagnostics', 'review'],
+    description: 'Bind this exact Agent session with a one-time code shown by Inspector. The returned token is private to this session.',
+    inputSchema: bindReviewSessionSchema, outputSchema: resultOutputSchema,
+    handler: agentHandler(store, args => {
+      const input = strictObject(args, ['code', 'agent'])
+      return { binding: store.bindReviewSession({
+        code: requiredString(input.code, 'code', 64),
+        agent: requiredString(input.agent, 'agent', 32) as InspectorReviewAgent
+      }) }
+    })
+  })
+  tool({
+    id: 'vue-doctor:wait-for-review-task', title: 'Wait for Inspector review task', safety: 'action', tags: ['vue', 'diagnostics', 'review'],
+    description: 'Claim or recover the current review task bound to this Agent session, waiting for at most 30 seconds when the queue is empty.',
+    inputSchema: waitReviewTaskSchema, outputSchema: resultOutputSchema,
+    handler: agentHandler(store, async args => {
+      const input = strictObject(args, ['token', 'timeoutMs'])
+      const task = await store.waitForReviewTask({
+        token: requiredString(input.token, 'token', 64),
+        timeoutMs: integer(input.timeoutMs, 'timeoutMs', 0, 30_000, 25_000)
+      })
+      return boundAgentResult(store.getSnapshot(), { task: task ? reviewTask(task) : null })
+    })
+  })
+  tool({
+    id: 'vue-doctor:get-review-finding', title: 'Get review finding', safety: 'read', tags: ['vue', 'diagnostics', 'review', 'evidence'],
+    description: 'Read immutable evidence captured when a review task was submitted, including after an unrelated Doctor rescan.',
+    inputSchema: reviewFindingSchema, outputSchema: resultOutputSchema,
+    handler: agentHandler(store, args => {
+      const input = strictObject(args, ['token', 'taskId', 'findingId', 'evidenceOffset', 'evidenceLimit'])
+      const finding = store.getReviewFinding({
+        token: requiredString(input.token, 'token', 64),
+        taskId: requiredString(input.taskId, 'taskId', 64),
+        findingId: requiredString(input.findingId, 'findingId', 128),
+        evidenceOffset: integer(input.evidenceOffset, 'evidenceOffset', 0, Number.MAX_SAFE_INTEGER, 0),
+        evidenceLimit: integer(input.evidenceLimit, 'evidenceLimit', 1, maxDetailLimit, maxDetailLimit)
+      })
+      return boundAgentResult(store.getSnapshot(), { finding: findingDetail(finding) })
+    })
+  })
+  tool({
+    id: 'vue-doctor:complete-review-task', title: 'Complete Inspector review task', safety: 'action', tags: ['vue', 'diagnostics', 'review', 'scan'],
+    description: 'Report work on one claimed review task and run a fresh Doctor scan before publishing the task outcome.',
+    inputSchema: completeReviewTaskSchema, outputSchema: resultOutputSchema,
+    handler: agentHandler(store, async args => {
+      const input = strictObject(args, ['token', 'id', 'result'])
+      const task = await store.completeReviewTask({
+        token: requiredString(input.token, 'token', 64),
+        id: requiredString(input.id, 'id', 64),
+        ...(input.result === undefined ? {} : { result: optionalString(input.result, 'result', 4_000) })
+      })
+      return boundAgentResult(store.getSnapshot(), { task: reviewTask(task) })
+    })
+  })
 
   handles.push(context.agent.registerResource({
     id: 'vue-doctor:help',
@@ -348,15 +412,28 @@ function findingSummary(item: InspectorFindingSummary) {
   }
 }
 
+function reviewTask(task: InspectorReviewTask) {
+  return {
+    id: identifier(task.id, 'review task id'), snapshotId: identifier(task.snapshotId, 'snapshot id'),
+    action: task.action, status: task.status, createdAt: text(task.createdAt, 128), updatedAt: text(task.updatedAt, 128),
+    findingIds: task.findings.map(finding => identifier(finding.id, 'finding id')),
+    findings: task.findings.slice(0, maxArrayItems).map(findingSummary),
+    findingsTruncated: task.findings.length > maxArrayItems,
+    ...(task.note ? { note: text(task.note, maxLongText) } : {}),
+    ...(task.result ? { result: text(task.result, 4_000) } : {})
+  }
+}
+
 function findingDetail(item: InspectorFindingDetail) {
   return {
     ...findingSummary(item),
+    snapshotId: identifier(item.snapshotId, 'snapshot id'),
     evidenceOffset: item.evidenceOffset,
-    evidenceLimit: Math.min(item.evidenceLimit, maxDetailLimit),
+    evidenceLimit: item.evidenceLimit,
     evidenceTotal: item.evidenceTotal,
     evidenceReturned: item.evidence.length,
     evidenceTruncated: item.evidenceOffset + item.evidence.length < item.evidenceTotal,
-    evidence: item.evidence.slice(0, maxDetailLimit).map(evidence => ({
+    evidence: item.evidence.map(evidence => ({
       kind: text(evidence.kind), ...(evidence.file ? { file: text(evidence.file) } : {}),
       ...(evidence.line ? { line: evidence.line } : {}), ...(evidence.column ? { column: evidence.column } : {}),
       ...(evidence.endLine ? { endLine: evidence.endLine } : {}), ...(evidence.endColumn ? { endColumn: evidence.endColumn } : {}),
@@ -636,6 +713,9 @@ function collectArrays(value: unknown): ArrayCandidate[] {
   const candidates: ArrayCandidate[] = []
   const visit = (current: unknown, path: string, parent?: Record<string, unknown> | unknown[], key?: string | number) => {
     if (Array.isArray(current)) {
+      // Review task IDs are the complete work contract. Detail previews can shrink,
+      // but dropping IDs would let an Agent complete a batch it never inspected.
+      if (key === 'findingIds') return
       if (parent && key !== undefined) candidates.push({ value: current, parent, key, path })
       current.forEach((item, index) => visit(item, `${path}[${index}]`, current, index))
       return
@@ -653,6 +733,10 @@ function markArrayTruncated(parent: Record<string, unknown> | unknown[], key: st
   if (key === 'items') {
     parent.returned = returned
     parent.truncated = true
+    return
+  }
+  if (key === 'findings') {
+    parent.findingsTruncated = true
     return
   }
   if (['evidence', 'suggestions', 'tags', 'edits', 'diagnostics'].includes(key)) {
@@ -762,3 +846,25 @@ const sourceContextSchema = objectSchema({
   id: { type: 'string', minLength: 1, maxLength: maxText },
   contextLines: { type: 'integer', minimum: 0, maximum: maxSourceContextLines, default: 3 }
 }, ['snapshotId', 'id'])
+const reviewAgentProperty = { enum: ['codex', 'claude-code', 'qoder', 'omp', 'opencode'] }
+const reviewTokenProperty = { type: 'string', pattern: '^vdt1:[A-Za-z0-9_-]{43}$' }
+const bindReviewSessionSchema = objectSchema({
+  code: { type: 'string', pattern: '^vdp1:[A-Za-z0-9_-]{24}$' },
+  agent: reviewAgentProperty
+}, ['code', 'agent'])
+const waitReviewTaskSchema = objectSchema({
+  token: reviewTokenProperty,
+  timeoutMs: { type: 'integer', minimum: 0, maximum: 30_000, default: 25_000 }
+}, ['token'])
+const completeReviewTaskSchema = objectSchema({
+  token: reviewTokenProperty,
+  id: { type: 'string', pattern: '^vdr1:[A-Za-z0-9_-]{24}$' },
+  result: { type: 'string', maxLength: 4_000 }
+}, ['token', 'id'])
+const reviewFindingSchema = objectSchema({
+  token: reviewTokenProperty,
+  taskId: { type: 'string', pattern: '^vdr1:[A-Za-z0-9_-]{24}$' },
+  findingId: { type: 'string', minLength: 1, maxLength: 128 },
+  evidenceOffset: { type: 'integer', minimum: 0 },
+  evidenceLimit: { type: 'integer', minimum: 1, maximum: maxDetailLimit, default: maxDetailLimit }
+}, ['token', 'taskId', 'findingId'])

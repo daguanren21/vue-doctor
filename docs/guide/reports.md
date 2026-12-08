@@ -56,7 +56,7 @@ Optional `ruleCatalogs` contains serializable rule metadata discovered during th
 
 ## Diagnostics and coverage
 
-Reports add `diagnostics[].domain`, `tags`, `rulePack`, and `domainCoverage`. The domains are component-library contracts, CSS/styles, interaction, Vue syntax/API, Vite, and conventions; rules without domain metadata remain unclassified. A finding has one primary domain and is counted once, even when its tags cross domains. Inspector groups findings by domain and lets you search tags or follow them from the Rule tab.
+Reports add `diagnostics[].domain`, `tags`, `rulePack`, and `domainCoverage`. The domains are component-library contracts, CSS/styles, interaction, Vue syntax and APIs, TypeScript, Vite, and conventions; rules without domain metadata remain unclassified. A finding has one primary domain and is counted once, even when its tags cross domains. Inspector groups findings by domain and lets you search tags or follow them from the Rule tab.
 
 Domain coverage distinguishes `not-covered`, `not-reported`, `partial`, and `complete`. Rule counts describe registered definitions. Vite is explicitly not covered until a Vite rule pack is present; detecting the installed Vite version alone is not a completed Vite check. Top-level `checks` records built-in and external rule execution, including disabled, not-applicable, missing evidence and partial execution. Unknown Vue versions and failed source blocks carry explicit reasons; manual/runtime/policy acceptance remains pending. `rulePacks` continues to describe explicitly enabled external packs only. Unknown configured rule codes stop the run as configuration errors, including codes configured as `off`.
 

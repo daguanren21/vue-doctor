@@ -7,6 +7,7 @@ import { useInspectorWorkspace } from './useInspectorWorkspace'
 
 const firstId = `vds1:${'1'.repeat(32)}`
 const secondId = `vds1:${'2'.repeat(32)}`
+const bindingId = `vdb1:${'a'.repeat(24)}`
 
 function snapshot(snapshotId: string, revision: number, coverageStatus: InspectorSnapshot['coverageStatus'] = 'complete'): InspectorSnapshot {
   return {
@@ -55,12 +56,23 @@ function transportFixture(options: { snapshots?: InspectorSnapshot[] } = {}) {
     getSnippet: vi.fn(async request => ({ snapshotId: request.snapshotId, findingId: request.id, file: 'App.vue', startLine: 1, endLine: 1, language: 'vue', content: '' })),
     openEditor: vi.fn(async request => ({ snapshotId: request.snapshotId, ok: true as const })),
     exportReport: vi.fn(async request => ({ snapshotId: request.snapshotId, format: 'json' as const, contentType: 'application/json; charset=utf-8' as const, content: '{}' })),
+    getReviewState: vi.fn(async () => ({ revision: 1, session: { id: bindingId, agent: 'codex' as const, waiting: false }, tasks: [], reviewedFindingIds: [], pairingPending: false })),
+    prepareReviewSession: vi.fn(async () => ({ code: 'ABC-123', expiresAt: '2026-10-06T00:05:00.000Z', revision: 2 })),
+    cancelReviewPairing: vi.fn(async () => undefined),
+    submitReview: vi.fn(async request => ({
+      id: 'review-1', snapshotId: request.snapshotId, action: request.action, status: 'queued' as const,
+      findingCount: request.findingIds.length, createdAt: '2026-10-06T00:00:00.000Z', updatedAt: '2026-10-06T00:00:00.000Z'
+    })),
+    cancelReview: vi.fn(async request => ({
+      id: request.id, snapshotId: firstId, action: 'fix' as const, status: 'cancelled' as const,
+      findingCount: 1, createdAt: '2026-10-06T00:00:00.000Z', updatedAt: '2026-10-06T00:00:00.000Z'
+    })),
     subscribeConnection: vi.fn(next => {
       connectionListener = next
       next({ status: 'connected' })
       return () => { connectionListener = undefined }
     }),
-    subscribe: vi.fn(async next => { listener = next; next({ namespace: 'vue-doctor', protocolVersion: 1, revision: 1, snapshotId: firstId, status: 'idle' }); return () => { listener = undefined } }),
+    subscribe: vi.fn(async next => { listener = next; next({ namespace: 'vue-doctor', protocolVersion: 1, revision: 1, reviewRevision: 0, snapshotId: firstId, status: 'idle' }); return () => { listener = undefined } }),
     close: vi.fn()
   }
   return {
@@ -152,6 +164,7 @@ describe('useInspectorWorkspace', () => {
     const scope = effectScope()
     const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport }))!
     await state.initialize()
+    await state.loadReviewState()
     await new Promise(resolve => setTimeout(resolve, 0))
     expect(state.selectedFindingId.value).toBe(`finding:${firstId}`)
     vi.mocked(fixture.transport.queryFindings).mockResolvedValueOnce({
@@ -166,6 +179,24 @@ describe('useInspectorWorkspace', () => {
     expect(state.selectedFindingId.value).toBe('finding:page-2')
     expect(state.evidenceOffset.value).toBe(0)
     expect(fixture.transport.getFinding).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'finding:page-2' }))
+    scope.stop()
+  })
+
+  test('a failed selection from a previous result leaves an empty page unselected', async () => {
+    const fixture = transportFixture()
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport }))!
+    await state.initialize()
+    const previousId = state.selectedFindingId.value!
+    vi.mocked(fixture.transport.queryFindings).mockResolvedValueOnce({ snapshotId: firstId, offset: 0, limit: 100, total: 0, items: [] })
+    await state.loadActiveView()
+    vi.mocked(fixture.transport.getFinding).mockRejectedValueOnce(new Error('Finding no longer available'))
+    state.selectFinding(previousId)
+    await vi.waitFor(() => expect(state.detailLoading.value).toBe(false))
+    expect(state.selectedFindingId.value).toBeUndefined()
+    expect(state.selectedFinding.value).toBeUndefined()
+    await state.loadActiveView()
+    await vi.waitFor(() => expect(state.selectedFinding.value?.id).toBe(previousId))
     scope.stop()
   })
 
@@ -254,6 +285,299 @@ describe('useInspectorWorkspace', () => {
     resolveDisposed(disposedFixture.transport)
     await disposedAttempt
     expect(disposedFixture.transport.close).toHaveBeenCalledOnce()
+    scope.stop()
+  })
+
+  test('review selection survives filtering within a snapshot and clears when the snapshot changes', async () => {
+    const fixture = transportFixture({ snapshots: [snapshot(firstId, 1), snapshot(secondId, 2)] })
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport, debounceMs: 0 }))!
+    await state.initialize()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const findingId = `finding:${firstId}`
+    state.toggleFindingReview(findingId, true)
+    state.findingFilters.domain = 'vue'
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(state.selectedFindingIds.value.has(findingId)).toBe(true)
+
+    fixture.emit({ namespace: 'vue-doctor', protocolVersion: 1, revision: 2, snapshotId: secondId, status: 'idle' })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(state.selectedFindingIds.value.size).toBe(0)
+    expect(state.findingFilters.domain).toBe('vue')
+    scope.stop()
+  })
+
+  test('review state refreshes independently when its shared revision changes', async () => {
+    const fixture = transportFixture()
+    vi.mocked(fixture.transport.getReviewState).mockResolvedValue({
+      revision: 3,
+      session: { id: bindingId, agent: 'codex', waiting: true },
+      tasks: [],
+      reviewedFindingIds: [],
+      pairingPending: false
+    })
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport }))!
+    await state.initialize()
+    fixture.emit({
+      namespace: 'vue-doctor', protocolVersion: 1, revision: 1, reviewRevision: 3,
+      snapshotId: firstId, status: 'idle'
+    })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(fixture.transport.getReviewState).toHaveBeenCalledTimes(2)
+    expect(state.reviewState.value.session).toEqual({ id: bindingId, agent: 'codex', waiting: true })
+    expect(state.reviewAvailable.value).toBe(true)
+    scope.stop()
+  })
+
+  test('submitting a review uses the current snapshot and clears only after success', async () => {
+    const fixture = transportFixture()
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport }))!
+    await state.initialize()
+    await state.loadReviewState()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const findingId = `finding:${firstId}`
+    state.toggleFindingReview(findingId, true)
+    await state.submitReview('not-a-problem', 'Reviewed in this project')
+    expect(fixture.transport.submitReview).toHaveBeenCalledWith({
+      bindingId,
+      snapshotId: firstId,
+      findingIds: [findingId],
+      action: 'not-a-problem',
+      note: 'Reviewed in this project'
+    })
+    expect(state.selectedFindingIds.value.size).toBe(0)
+    scope.stop()
+  })
+
+  test('caps review selection across pages at the protocol limit', async () => {
+    const fixture = transportFixture()
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport }))!
+    await state.initialize()
+    for (let index = 0; index < 101; index++) state.toggleFindingReview(`finding-${index}`, true)
+    expect(state.selectedFindingIds.value.size).toBe(100)
+    expect(state.selectedFindingIds.value.has('finding-100')).toBe(false)
+    expect(state.reviewSelectionFull.value).toBe(true)
+    scope.stop()
+  })
+
+  test('keeps replacement pairing visible until the session identity changes', async () => {
+    const fixture = transportFixture()
+    vi.mocked(fixture.transport.prepareReviewSession).mockResolvedValueOnce({
+      code: 'PAIR-2', expiresAt: '2026-10-06T00:05:00.000Z', revision: 2, previousBindingId: bindingId
+    })
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport }))!
+    await state.initialize()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await state.prepareReviewSession()
+    vi.mocked(fixture.transport.getReviewState)
+      .mockResolvedValueOnce({ revision: 2, session: { id: bindingId, agent: 'codex', waiting: false }, tasks: [], reviewedFindingIds: [], pairingPending: true })
+      .mockResolvedValueOnce({ revision: 3, session: { id: `vdb1:${'b'.repeat(24)}`, agent: 'opencode', waiting: true }, tasks: [], reviewedFindingIds: [], pairingPending: false })
+    await state.loadReviewState()
+    expect(state.reviewPairing.value?.code).toBe('PAIR-2')
+    await state.loadReviewState()
+    expect(state.reviewPairing.value).toBeUndefined()
+    scope.stop()
+  })
+
+  test('does not submit to the previous session while replacement pairing is open', async () => {
+    const fixture = transportFixture()
+    vi.mocked(fixture.transport.prepareReviewSession).mockResolvedValueOnce({
+      code: 'PAIR-2', expiresAt: '2026-10-06T00:05:00.000Z', revision: 2, previousBindingId: bindingId
+    })
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport }))!
+    await state.initialize()
+    await state.loadReviewState()
+    await state.prepareReviewSession()
+    state.toggleFindingReview(`finding:${firstId}`, true)
+    await state.submitReview('fix')
+    expect(fixture.transport.submitReview).not.toHaveBeenCalled()
+    expect(state.selectedFindingIds.value).toEqual(new Set([`finding:${firstId}`]))
+    scope.stop()
+  })
+
+  test('honors a replacement pairing owned by another Inspector tab', async () => {
+    const fixture = transportFixture()
+    vi.mocked(fixture.transport.getReviewState).mockResolvedValue({
+      revision: 2,
+      session: { id: bindingId, agent: 'codex', waiting: false },
+      tasks: [],
+      reviewedFindingIds: [],
+      pairingPending: true
+    })
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport }))!
+    await state.initialize()
+    await state.loadReviewState()
+    state.toggleFindingReview(`finding:${firstId}`, true)
+    await state.submitReview('fix')
+    await state.prepareReviewSession()
+    expect(state.reviewState.value.pairingPending).toBe(true)
+    expect(state.reviewPairing.value).toBeUndefined()
+    expect(fixture.transport.submitReview).not.toHaveBeenCalled()
+    expect(fixture.transport.prepareReviewSession).not.toHaveBeenCalled()
+    scope.stop()
+  })
+
+  test('rotates and cancels only the pairing code owned by this tab', async () => {
+    const fixture = transportFixture()
+    vi.mocked(fixture.transport.prepareReviewSession)
+      .mockResolvedValueOnce({ code: 'PAIR-1', expiresAt: '2026-10-06T00:05:00.000Z', revision: 2, previousBindingId: bindingId })
+      .mockResolvedValueOnce({ code: 'PAIR-2', expiresAt: '2026-10-06T00:06:00.000Z', revision: 3, previousBindingId: bindingId })
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport }))!
+    await state.initialize()
+    await state.prepareReviewSession()
+    await state.prepareReviewSession()
+    expect(fixture.transport.prepareReviewSession).toHaveBeenNthCalledWith(1, undefined)
+    expect(fixture.transport.prepareReviewSession).toHaveBeenNthCalledWith(2, { code: 'PAIR-1' })
+    expect(state.reviewPairing.value?.code).toBe('PAIR-2')
+    await state.cancelReviewPairing()
+    expect(fixture.transport.cancelReviewPairing).toHaveBeenCalledWith({ code: 'PAIR-2' })
+    expect(state.reviewPairing.value).toBeUndefined()
+    scope.stop()
+  })
+
+  test('keeps local pairing across older state and clears it after expiry is published', async () => {
+    const fixture = transportFixture()
+    vi.mocked(fixture.transport.prepareReviewSession).mockResolvedValueOnce({
+      code: 'PAIR-5', expiresAt: '2026-10-06T00:05:00.000Z', revision: 5, previousBindingId: bindingId
+    })
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport }))!
+    await state.initialize()
+    await state.prepareReviewSession()
+    vi.mocked(fixture.transport.getReviewState)
+      .mockResolvedValueOnce({ revision: 4, session: { id: bindingId, agent: 'codex', waiting: false }, tasks: [], reviewedFindingIds: [], pairingPending: false })
+      .mockResolvedValueOnce({ revision: 5, session: { id: bindingId, agent: 'codex', waiting: false }, tasks: [], reviewedFindingIds: [], pairingPending: false })
+    await state.loadReviewState()
+    expect(state.reviewPairing.value?.code).toBe('PAIR-5')
+    await state.loadReviewState()
+    expect(state.reviewPairing.value).toBeUndefined()
+    scope.stop()
+  })
+
+  test.each(['prepareReviewSession', 'cancelReviewPairing'] as const)('recovers from an expired code after %s without erasing the error', async operation => {
+    const fixture = transportFixture()
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport }))!
+    await state.initialize()
+    await state.prepareReviewSession()
+    vi.mocked(fixture.transport[operation]).mockRejectedValueOnce(new Error('Pairing code expired'))
+    vi.mocked(fixture.transport.getReviewState).mockResolvedValue({ revision: 3, tasks: [], reviewedFindingIds: [], pairingPending: false })
+    await state[operation]()
+    expect(state.reviewPairing.value).toBeUndefined()
+    expect(state.reviewState.value.pairingPending).toBe(false)
+    expect(state.reviewError.value).toBe('Pairing code expired')
+
+    fixture.emit({ namespace: 'vue-doctor', protocolVersion: 1, revision: 1, reviewRevision: 3, snapshotId: firstId, status: 'idle' })
+    await nextTick()
+    expect(state.reviewError.value).toBe('Pairing code expired')
+    vi.mocked(fixture.transport.prepareReviewSession).mockResolvedValueOnce({ code: 'NEW', revision: 4, expiresAt: '2026-10-06T00:10:00.000Z' })
+    await state.prepareReviewSession()
+    expect(fixture.transport.prepareReviewSession).toHaveBeenLastCalledWith(undefined)
+    expect(state.reviewPairing.value?.code).toBe('NEW')
+    expect(state.reviewError.value).toBeUndefined()
+    scope.stop()
+  })
+
+  test('a rejected rotation never exposes another tab’s pending pairing as its own', async () => {
+    const fixture = transportFixture()
+    vi.mocked(fixture.transport.prepareReviewSession)
+      .mockResolvedValueOnce({ code: 'OLD', revision: 2, previousBindingId: bindingId, expiresAt: '2026-10-06T00:05:00.000Z' })
+      .mockRejectedValueOnce(new Error('Pairing code no longer current'))
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport }))!
+    await state.initialize()
+    await state.prepareReviewSession()
+    vi.mocked(fixture.transport.getReviewState).mockResolvedValue({
+      revision: 4, tasks: [], reviewedFindingIds: [], pairingPending: true, session: { id: bindingId, agent: 'codex', waiting: false }
+    })
+    await state.prepareReviewSession()
+    expect(state.reviewState.value.pairingPending).toBe(true)
+    expect(state.reviewPairing.value).toBeUndefined()
+    await state.cancelReviewPairing()
+    await state.prepareReviewSession()
+    expect(fixture.transport.cancelReviewPairing).not.toHaveBeenCalled()
+    expect(fixture.transport.prepareReviewSession).toHaveBeenCalledTimes(2)
+    scope.stop()
+  })
+
+  test('reconnecting at the same review revision respects a pending code and can pair after its expiry', async () => {
+    const fixture = transportFixture()
+    vi.mocked(fixture.transport.getReviewState).mockResolvedValue({ revision: 2, tasks: [], reviewedFindingIds: [], pairingPending: true })
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport }))!
+    await state.initialize()
+    await state.initialize()
+    expect(state.reviewState.value.pairingPending).toBe(true)
+    await state.prepareReviewSession()
+    expect(fixture.transport.prepareReviewSession).not.toHaveBeenCalled()
+    vi.mocked(fixture.transport.getReviewState).mockResolvedValue({ revision: 3, tasks: [], reviewedFindingIds: [], pairingPending: false })
+    fixture.emit({ namespace: 'vue-doctor', protocolVersion: 1, revision: 1, reviewRevision: 3, snapshotId: firstId, status: 'idle' })
+    await nextTick()
+    await state.prepareReviewSession()
+    expect(state.reviewPairing.value?.code).toBe('ABC-123')
+    scope.stop()
+  })
+
+  test('ignores a pending review mutation after reconnecting', async () => {
+    const oldFixture = transportFixture()
+    const nextFixture = transportFixture({ snapshots: [snapshot(secondId, 2)] })
+    let finishOld!: () => void
+    vi.mocked(oldFixture.transport.submitReview).mockImplementationOnce(() => new Promise(resolve => {
+      finishOld = () => resolve({
+        id: 'old-review', snapshotId: firstId, action: 'fix', status: 'queued', findingCount: 1,
+        createdAt: '2026-10-06T00:00:00.000Z', updatedAt: '2026-10-06T00:00:00.000Z'
+      })
+    }))
+    const connect = vi.fn().mockResolvedValueOnce(oldFixture.transport).mockResolvedValueOnce(nextFixture.transport)
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect }))!
+    await state.initialize()
+    await state.loadReviewState()
+    state.toggleFindingReview(`finding:${firstId}`, true)
+    const pending = state.submitReview('fix')
+    await state.initialize()
+    state.toggleFindingReview(`finding:${secondId}`, true)
+    finishOld()
+    await pending
+    expect(state.snapshot.value?.snapshotId).toBe(secondId)
+    expect(state.selectedFindingIds.value).toEqual(new Set([`finding:${secondId}`]))
+    expect(state.reviewBusy.value).toBe(false)
+    scope.stop()
+  })
+
+  test('preserves selection and error context when review submission fails', async () => {
+    const fixture = transportFixture()
+    vi.mocked(fixture.transport.submitReview).mockRejectedValueOnce(new Error('stale review'))
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport }))!
+    await state.initialize()
+    await state.loadReviewState()
+    const findingId = `finding:${firstId}`
+    state.toggleFindingReview(findingId, true)
+    await state.submitReview('not-a-problem', 'Keep this reason')
+    expect(state.selectedFindingIds.value).toEqual(new Set([findingId]))
+    expect(state.reviewError.value).toBe('stale review')
+    expect(state.reviewSubmitRevision.value).toBe(0)
+    scope.stop()
+  })
+
+  test('stops tracking a running task without claiming the Agent was cancelled', async () => {
+    const fixture = transportFixture()
+    const scope = effectScope()
+    const state = scope.run(() => useInspectorWorkspace({ route: ref('findings'), connect: async () => fixture.transport }))!
+    await state.initialize()
+    await state.cancelReview({
+      id: 'running-review', snapshotId: firstId, action: 'fix', status: 'running', findingCount: 1,
+      createdAt: '2026-10-06T00:00:00.000Z', updatedAt: '2026-10-06T00:00:00.000Z'
+    })
+    expect(fixture.transport.cancelReview).toHaveBeenCalledWith({ id: 'running-review', abandon: true })
     scope.stop()
   })
 })

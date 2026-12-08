@@ -41,7 +41,7 @@
     "@daguanren21/vue-doctor-inspector": "workspace:*",
     "@daguanren21/vue-doctor-inspector-ui": "workspace:*",
     "@daguanren21/vue-doctor-runner": "workspace:*",
-    "unplugin": "3.3.0"
+    "unplugin": "3.7.0"
   },
   "scripts": {
     "build": "tsdown src/index.ts src/options.ts --format esm --dts",

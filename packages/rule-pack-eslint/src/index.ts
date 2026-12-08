@@ -13,6 +13,7 @@ import { realpath } from 'node:fs/promises'
 import type {
   Diagnostic,
   DoctorRuleCheck,
+  DoctorDiagnosticDomain,
   DoctorRulePack,
   DoctorRuleDefinition,
   DoctorRulePackResult,
@@ -55,6 +56,10 @@ export const eslintRulePack: DoctorRulePack = defineRules({
 export const eslintRuleDefinitions: readonly DoctorRuleDefinition[] = eslintRulePack.rules
 
 const projectAnalysisCode = 'eslint/project-analysis'
+const pluginDomains = new Map<string, DoctorDiagnosticDomain>([
+  ['eslint-plugin-vue', 'vue'],
+  ['@typescript-eslint/eslint-plugin', 'typescript']
+])
 
 export interface ProjectEslintPackageRequest {
   root: string
@@ -161,14 +166,22 @@ async function prepareProjectEslintRulePack(
         text: sourceTexts.get(file.filePath)
       })))
     })))
-    const rules = new Map<string, { enabled: boolean; title?: string; description?: string; url?: string }>()
+    const rules = new Map<string, {
+      enabled: boolean
+      domain: DoctorDiagnosticDomain
+      title?: string
+      description?: string
+      url?: string
+    }>()
     for (const item of plans) {
       for (const rule of item.preparation.rules) {
         const code = doctorEslintCode(rule.ruleId)
         const previous = rules.get(code)
+        const domain = pluginDomains.get(rule.pluginPackage ?? '') ?? 'conventions'
         rules.set(code, {
           ...previous,
           enabled: Boolean(previous?.enabled || rule.severity > 0),
+          domain: previous && previous.domain !== domain ? 'conventions' : domain,
           ...(rule.title ? { title: rule.title } : {}),
           ...(rule.description ? { description: rule.description } : {}),
           ...(rule.url ? { url: rule.url } : {})
@@ -180,7 +193,7 @@ async function prepareProjectEslintRulePack(
       title: state.title ?? code.slice('eslint/'.length),
       description: state.description ?? `Evaluate the ${code.slice('eslint/'.length)} rule from the consuming project's ESLint flat config.`,
       category: 'eslint',
-      domain: 'conventions',
+      domain: state.domain,
       verification: 'static',
       defaultEnabled: state.enabled,
       tags: ['eslint', 'project-config'],
