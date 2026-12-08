@@ -17,6 +17,7 @@ export interface ProjectEslintRuleState {
   title?: string
   description?: string
   url?: string
+  pluginPackage?: string | null
 }
 
 export interface ProjectEslintFilePlan {
@@ -280,8 +281,10 @@ function stableRules(config) {
       .filter(name => ruleId.startsWith(name + '/'))
       .sort((left, right) => right.length - left.length)[0]
     const localName = pluginName ? ruleId.slice(pluginName.length + 1) : undefined
+    const plugin = pluginName ? config.plugins?.[pluginName] : undefined
+    const pluginPackage = plugin?.meta?.name
     const module = pluginName && localName
-      ? config.plugins?.[pluginName]?.rules?.[localName]
+      ? plugin?.rules?.[localName]
       : builtinRules.get(ruleId)
     const description = module?.meta?.docs?.description
     const url = module?.meta?.docs?.url
@@ -289,17 +292,24 @@ function stableRules(config) {
       ruleId,
       severity: severity(entry),
       ...(description ? { title: description, description } : {}),
-      ...(url ? { url } : {})
+      ...(url ? { url } : {}),
+      pluginPackage: typeof pluginPackage === 'string' ? pluginPackage : null
     }
   })
     .sort((left, right) => left.ruleId < right.ruleId ? -1 : left.ruleId > right.ruleId ? 1 : 0)
+}
+function mergeRule(previous, rule) {
+  const merged = { ...previous, ...rule, severity: Math.max(previous?.severity ?? 0, rule.severity) }
+  if (previous?.pluginPackage !== undefined && rule.pluginPackage !== undefined
+    && previous.pluginPackage !== rule.pluginPackage) merged.pluginPackage = null
+  return merged
 }
 function mergeRules(...groups) {
   const merged = new Map()
   for (const group of groups) {
     for (const rule of group) {
       const previous = merged.get(rule.ruleId)
-      merged.set(rule.ruleId, { ...previous, ...rule, severity: Math.max(previous?.severity ?? 0, rule.severity) })
+      merged.set(rule.ruleId, mergeRule(previous, rule))
     }
   }
   return [...merged.values()].sort((left, right) => left.ruleId < right.ruleId ? -1 : left.ruleId > right.ruleId ? 1 : 0)
@@ -393,7 +403,7 @@ async function prepare(params) {
     const config = await discovery.calculateConfigForFile(join(probeRoot, '__vue_doctor_config_probe__.' + extension))
     for (const rule of stableRules(config)) {
       const previous = configuredRules.get(rule.ruleId)
-      configuredRules.set(rule.ruleId, { ...previous, ...rule, severity: Math.max(previous?.severity ?? 0, rule.severity) })
+      configuredRules.set(rule.ruleId, mergeRule(previous, rule))
     }
   }
   const files = []
@@ -424,7 +434,7 @@ async function prepare(params) {
     const rules = mergeRules(stableRules(config), virtualRules, observed, reportedRules)
     for (const rule of rules) {
       const previous = configuredRules.get(rule.ruleId)
-      configuredRules.set(rule.ruleId, { ...previous, ...rule, severity: Math.max(previous?.severity ?? 0, rule.severity) })
+      configuredRules.set(rule.ruleId, mergeRule(previous, rule))
     }
     if (config) files.push({ filePath, rules })
   }

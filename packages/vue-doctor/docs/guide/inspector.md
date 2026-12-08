@@ -29,6 +29,16 @@ Select VS Code, Cursor or WebStorm beside a finding, then choose **Open source**
 
 Incomplete coverage remains visible while browsing, including when no findings match the current filters. Review Coverage before treating an empty result as clean.
 
+## Send selected findings to your Agent
+
+Use the problem domain and rule pack filters to find the diagnostics you want to review. Choose **Pair Agent** and follow the [MCP pairing workflow](./mcp.md#review-inspector-findings-in-the-current-session) in the Agent session working on this project.
+
+Keep the tab that issued the code open until pairing finishes. Only that page can replace or cancel its code. All tabs pause new submissions while pairing is pending. Reloading or closing the page does not transfer ownership: if the code goes unused, it expires within 5 minutes of issue, and you can pair again from any tab.
+
+Select up to 100 findings per batch and choose **Fix** or **Mark as non-issue**. You can add a note to explain your decision. The review status updates as the Agent claims the task, reports its result, and Doctor rescans the project. Even a complete scan cannot confirm a fix for a selected file if the rule’s counts show only a subset of files was checked, or if those counts are missing. The task stays **Needs review**, not **Fixed**.
+
+**Mark as non-issue** records your review for the current Inspector session. Undo the mark from **Review history**, which keeps the latest 50 completed tasks. A rescan retires queued tasks from the previous snapshot. A non-issue mark follows a finding when the new snapshot contains a unique match. Review history flags ambiguous matches. Project diagnostics and CI rules still apply.
+
 ## Host integrations
 
 When a Vite DevTools host is installed, the same Doctor workspace registers with that host. Without one, Vite serves an independent Inspector at `/vue-doctor/`. CLI Inspector also works with Vue CLI and persisted reports, without a Vite dependency in the consuming project. The legacy JSON report endpoint remains available for local integrations; fetching that endpoint with an analysis provider still refreshes its report. Legacy report, snippet and editor APIs accept same-origin loopback requests; remote hosts use the authenticated Doctor workspace.

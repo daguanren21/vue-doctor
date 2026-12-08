@@ -4,6 +4,8 @@ import type { RpcFunctionDefinitionAnyWithContext } from 'devframe/rpc'
 import type {
   ExportReportRequest,
   ExportReportResult,
+  CancelInspectorReviewPairingRequest,
+  CancelInspectorReviewRequest,
   GetFindingRequest,
   GetAuditRequest,
   GetSnippetRequest,
@@ -13,6 +15,11 @@ import type {
   InspectorFindingDetail,
   InspectorFindingSummary,
   InspectorPage,
+  InspectorReviewPairing,
+  PrepareInspectorReviewSessionRequest,
+  InspectorReviewRequest,
+  InspectorReviewState,
+  InspectorReviewTaskSummary,
   InspectorRuleItem,
   InspectorSharedState,
   InspectorSnapshot,
@@ -60,6 +67,11 @@ declare module 'devframe' {
     'vue-doctor:run': (request?: RunInspectorRequest) => Promise<RunInspectorResult>
     'vue-doctor:getSnippet': (request: GetSnippetRequest) => Promise<InspectorSnippet>
     'vue-doctor:openEditor': (request: OpenEditorRequest) => Promise<InspectorActionResult>
+    'vue-doctor:getReviewState': (request?: Record<string, never>) => InspectorReviewState
+    'vue-doctor:prepareReviewSession': (request?: PrepareInspectorReviewSessionRequest) => InspectorReviewPairing
+    'vue-doctor:cancelReviewPairing': (request: CancelInspectorReviewPairingRequest) => void
+    'vue-doctor:submitReview': (request: InspectorReviewRequest) => InspectorReviewTaskSummary
+    'vue-doctor:cancelReview': (request: CancelInspectorReviewRequest) => InspectorReviewTaskSummary
   }
 
   interface DevframeRpcSharedStates {
@@ -90,14 +102,13 @@ export function createVueDoctorDevframe(options: CreateVueDoctorDevframeOptions)
     ...(clientAssets ? { clientAssets } : {}),
     async setup(context) {
       const scoped = context.scope(VUE_DOCTOR_DEVFRAME_ID)
-      for (const definition of createVueDoctorRpcDefinitions(options.store)) scoped.rpc.register(definition)
-
       const shared = await scoped.rpc.sharedState(VUE_DOCTOR_SHARED_STATE_KEY, {
         initialValue: options.store.getSharedState()
       })
-      const unsubscribe = options.store.onStateChange((next) => {
-        shared.mutate((current) => replaceState(current, next))
-      })
+      const syncState = (next: InspectorSharedState) => shared.mutate(current => replaceState(current, next))
+      syncState(options.store.getSharedState())
+      const unsubscribe = options.store.onStateChange(syncState)
+      for (const operation of createVueDoctorRpcDefinitions(options.store)) scoped.rpc.register(operation)
       const unregisterAgent = registerVueDoctorAgent(context, options.store)
       registerMountDisposer(definition, context, () => {
         unregisterAgent()
@@ -196,6 +207,39 @@ export function createVueDoctorRpcDefinitions(
       type: 'action',
       jsonSerializable: true,
       handler: (request: OpenEditorRequest) => store.openEditor(request)
+    }),
+    defineRpcFunction({
+      name: VUE_DOCTOR_RPC_METHODS.getReviewState,
+      type: 'query',
+      jsonSerializable: true,
+      handler: (request?: Record<string, never>) => {
+        assertGetSnapshotRequest(request)
+        return store.getReviewState()
+      }
+    }),
+    defineRpcFunction({
+      name: VUE_DOCTOR_RPC_METHODS.prepareReviewSession,
+      type: 'action',
+      jsonSerializable: true,
+      handler: (request?: PrepareInspectorReviewSessionRequest) => store.prepareReviewSession(request)
+    }),
+    defineRpcFunction({
+      name: VUE_DOCTOR_RPC_METHODS.cancelReviewPairing,
+      type: 'action',
+      jsonSerializable: true,
+      handler: (request: CancelInspectorReviewPairingRequest) => store.cancelReviewPairing(request)
+    }),
+    defineRpcFunction({
+      name: VUE_DOCTOR_RPC_METHODS.submitReview,
+      type: 'action',
+      jsonSerializable: true,
+      handler: (request: InspectorReviewRequest) => store.submitReview(request)
+    }),
+    defineRpcFunction({
+      name: VUE_DOCTOR_RPC_METHODS.cancelReview,
+      type: 'action',
+      jsonSerializable: true,
+      handler: (request: CancelInspectorReviewRequest) => store.cancelReview(request)
     })
   ] as const
 }
@@ -215,6 +259,8 @@ function registerMountDisposer(
 }
 
 function replaceState(current: InspectorSharedState, next: InspectorSharedState): void {
-  for (const key of Object.keys(current) as Array<keyof InspectorSharedState>) delete current[key]
+  for (const key of Object.keys(current) as Array<keyof InspectorSharedState>) {
+    if (!(key in next)) delete current[key]
+  }
   Object.assign(current, next)
 }

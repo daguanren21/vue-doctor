@@ -7,6 +7,7 @@ import {
   watch,
   type Ref
 } from 'vue'
+import { INSPECTOR_REVIEW_MAX_FINDINGS } from '@daguanren21/vue-doctor-inspector-protocol'
 import type {
   ExportReportResult,
   InspectorAuditItem,
@@ -18,6 +19,9 @@ import type {
   InspectorFindingSummary,
   InspectorPage,
   InspectorRuleItem,
+  InspectorReviewPairing,
+  InspectorReviewState,
+  InspectorReviewTaskSummary,
   InspectorRuleStatus,
   InspectorSeverity,
   InspectorSharedState,
@@ -89,9 +93,17 @@ export function useInspectorWorkspace(options: UseInspectorWorkspaceOptions) {
   const detailError = shallowRef<string>()
   const editorError = shallowRef<string>()
   const exporting = shallowRef(false)
+  const reviewState = shallowRef<InspectorReviewState>({ revision: 0, tasks: [], reviewedFindingIds: [], pairingPending: false })
+  const reviewPairing = shallowRef<InspectorReviewPairing>()
+  const reviewActionError = shallowRef<string>()
+  const reviewStateError = shallowRef<string>()
+  const reviewError = computed(() => reviewActionError.value ?? reviewStateError.value)
+  const reviewBusy = shallowRef(false)
+  const reviewSubmitRevision = shallowRef(0)
 
   const findings = shallowRef<InspectorPage<InspectorFindingSummary>>(emptyPage())
   const selectedFindingId = shallowRef<string>()
+  const selectedFindingIds = shallowRef<ReadonlySet<string>>(new Set())
   const selectedFinding = shallowRef<InspectorFindingDetail>()
   const selectedSnippet = shallowRef<InspectorSnippet>()
   const evidenceOffset = shallowRef(0)
@@ -125,6 +137,9 @@ export function useInspectorWorkspace(options: UseInspectorWorkspaceOptions) {
   let viewSequence = 0
   let detailSequence = 0
   let auditDetailSequence = 0
+  let reviewSequence = 0
+  let rejectedPairingRevision: number | undefined
+  let reviewMutationSequence = 0
   let filterTimer: ReturnType<typeof setTimeout> | undefined
 
   const stale = computed(() => Boolean(snapshot.value) && (
@@ -135,9 +150,25 @@ export function useInspectorWorkspace(options: UseInspectorWorkspaceOptions) {
   ))
   const hasSnapshot = computed(() => Boolean(snapshot.value))
   const zeroFindingsIsClean = computed(() => snapshot.value?.counts.findings === 0 && snapshot.value.coverageStatus === 'complete')
+  const reviewAvailable = computed(() => typeof sharedState.value?.reviewRevision === 'number')
+  const reviewSelectionFull = computed(() => selectedFindingIds.value.size >= INSPECTOR_REVIEW_MAX_FINDINGS)
+
+  function resetReviewConnectionState() {
+    reviewSequence++
+    reviewMutationSequence++
+    reviewState.value = { revision: 0, tasks: [], reviewedFindingIds: [], pairingPending: false }
+    reviewPairing.value = undefined
+    rejectedPairingRevision = undefined
+    reviewActionError.value = undefined
+    reviewStateError.value = undefined
+    reviewBusy.value = false
+    clearFindingReviewSelection()
+  }
 
   async function initialize() {
     const sequence = ++connectionSequence
+    resetReviewConnectionState()
+    sharedState.value = undefined
     unsubscribe?.()
     unsubscribe = undefined
     unsubscribeConnection?.()
@@ -208,6 +239,7 @@ export function useInspectorWorkspace(options: UseInspectorWorkspaceOptions) {
       handleSharedStateError(new Error('The analysis host returned an invalid shared state: missing status or revision.'))
       return
     }
+    const previousReviewRevision = sharedState.value?.reviewRevision
     sharedState.value = next
     connectionStatus.value = 'connected'
     connectionError.value = undefined
@@ -218,6 +250,7 @@ export function useInspectorWorkspace(options: UseInspectorWorkspaceOptions) {
       || next.revision > snapshot.value.revision
       || (next.snapshotId && next.snapshotId !== snapshot.value.snapshotId && next.revision >= snapshot.value.revision)
     ) void refreshSnapshot()
+    if (typeof next.reviewRevision === 'number' && next.reviewRevision !== previousReviewRevision) void refreshReviewState()
   }
 
   function handleConnectionEvent(event: InspectorConnectionEvent) {
@@ -266,6 +299,7 @@ export function useInspectorWorkspace(options: UseInspectorWorkspaceOptions) {
         selectedFinding.value = undefined
         selectedSnippet.value = undefined
         clearAuditSelection()
+        clearFindingReviewSelection()
       }
       await loadActiveView()
       return true
@@ -452,6 +486,175 @@ export function useInspectorWorkspace(options: UseInspectorWorkspaceOptions) {
     void loadFindingDetail(id)
   }
 
+  function toggleFindingReview(id: string, selected?: boolean) {
+    const next = new Set(selectedFindingIds.value)
+    const shouldSelect = selected ?? !next.has(id)
+    if (shouldSelect) {
+      if (!next.has(id)) {
+        if (next.size >= INSPECTOR_REVIEW_MAX_FINDINGS) return
+        next.add(id)
+      }
+    } else {
+      next.delete(id)
+    }
+    selectedFindingIds.value = next
+  }
+
+  function togglePageReview(selected: boolean) {
+    const next = new Set(selectedFindingIds.value)
+    for (const finding of findings.value.items) {
+      if (!selected) {
+        next.delete(finding.id)
+        continue
+      }
+      if (next.has(finding.id)) continue
+      if (next.size >= INSPECTOR_REVIEW_MAX_FINDINGS) break
+      next.add(finding.id)
+    }
+    selectedFindingIds.value = next
+  }
+
+  function clearFindingReviewSelection() {
+    selectedFindingIds.value = new Set()
+  }
+
+  async function refreshReviewState() {
+    const requestTransport = transport
+    if (!requestTransport || !reviewAvailable.value) return
+    const generation = connectionSequence
+    const sequence = ++reviewSequence
+    try {
+      const next = await requestTransport.getReviewState()
+      if (disposed || generation !== connectionSequence || requestTransport !== transport || sequence !== reviewSequence) return
+      reviewState.value = next
+      const pairing = reviewPairing.value
+      if (pairing && next.revision >= pairing.revision) {
+        // After a rejected write, a newer pending state may belong to another tab.
+        if (!next.pairingPending || (next.session && pairing.previousBindingId !== next.session.id)
+          || (rejectedPairingRevision === pairing.revision && next.revision > pairing.revision)) {
+          reviewPairing.value = undefined
+        }
+        rejectedPairingRevision = undefined
+      }
+      reviewStateError.value = undefined
+    } catch (error) {
+      if (disposed || generation !== connectionSequence || requestTransport !== transport || sequence !== reviewSequence) return
+      reviewStateError.value = errorMessage(error)
+    }
+  }
+
+  function loadReviewState() {
+    reviewActionError.value = undefined
+    return refreshReviewState()
+  }
+
+  function reconcilePairingFailure(error: unknown) {
+    reviewActionError.value = errorMessage(error)
+    rejectedPairingRevision = reviewPairing.value?.revision
+    return refreshReviewState()
+  }
+
+  async function prepareReviewSession() {
+    const requestTransport = transport
+    if (!requestTransport || !reviewAvailable.value) return
+    const previousPairing = reviewPairing.value
+    if (reviewState.value.pairingPending && !previousPairing) return
+    const generation = connectionSequence
+    const mutation = ++reviewMutationSequence
+    reviewBusy.value = true
+    reviewActionError.value = undefined
+    try {
+      const pairing = await requestTransport.prepareReviewSession(previousPairing ? { code: previousPairing.code } : undefined)
+      if (disposed || generation !== connectionSequence || requestTransport !== transport || mutation !== reviewMutationSequence) return
+      reviewPairing.value = pairing
+    } catch (error) {
+      if (disposed || generation !== connectionSequence || requestTransport !== transport || mutation !== reviewMutationSequence) return
+      await reconcilePairingFailure(error)
+    } finally {
+      if (!disposed && generation === connectionSequence && requestTransport === transport && mutation === reviewMutationSequence) {
+        reviewBusy.value = false
+      }
+    }
+  }
+
+  async function cancelReviewPairing() {
+    const requestTransport = transport
+    const pairing = reviewPairing.value
+    if (!requestTransport || !reviewAvailable.value || !pairing) return
+    const generation = connectionSequence
+    const mutation = ++reviewMutationSequence
+    reviewBusy.value = true
+    reviewActionError.value = undefined
+    try {
+      await requestTransport.cancelReviewPairing({ code: pairing.code })
+      if (disposed || generation !== connectionSequence || requestTransport !== transport || mutation !== reviewMutationSequence) return
+      reviewPairing.value = undefined
+      await refreshReviewState()
+    } catch (error) {
+      if (disposed || generation !== connectionSequence || requestTransport !== transport || mutation !== reviewMutationSequence) return
+      await reconcilePairingFailure(error)
+    } finally {
+      if (!disposed && generation === connectionSequence && requestTransport === transport && mutation === reviewMutationSequence) {
+        reviewBusy.value = false
+      }
+    }
+  }
+
+  async function submitReview(action: 'fix' | 'not-a-problem', note?: string) {
+    const requestTransport = transport
+    const currentSnapshot = snapshot.value
+    const bindingId = reviewState.value.session?.id
+    if (!requestTransport || !currentSnapshot || !bindingId || reviewPairing.value || reviewState.value.pairingPending || selectedFindingIds.value.size === 0) return
+    const generation = connectionSequence
+    const mutation = ++reviewMutationSequence
+    const submittedIds = [...selectedFindingIds.value]
+    reviewBusy.value = true
+    reviewActionError.value = undefined
+    try {
+      await requestTransport.submitReview({
+        bindingId,
+        snapshotId: currentSnapshot.snapshotId,
+        findingIds: submittedIds,
+        action,
+        ...(note?.trim() ? { note: note.trim() } : {})
+      })
+      if (disposed || generation !== connectionSequence || requestTransport !== transport || mutation !== reviewMutationSequence) return
+      const nextSelection = new Set(selectedFindingIds.value)
+      for (const id of submittedIds) nextSelection.delete(id)
+      selectedFindingIds.value = nextSelection
+      reviewSubmitRevision.value++
+      await refreshReviewState()
+    } catch (error) {
+      if (disposed || generation !== connectionSequence || requestTransport !== transport || mutation !== reviewMutationSequence) return
+      reviewActionError.value = errorMessage(error)
+    } finally {
+      if (!disposed && generation === connectionSequence && requestTransport === transport && mutation === reviewMutationSequence) {
+        reviewBusy.value = false
+      }
+    }
+  }
+
+  async function cancelReview(task: InspectorReviewTaskSummary) {
+    const requestTransport = transport
+    if (!requestTransport || !reviewAvailable.value) return
+    const generation = connectionSequence
+    const mutation = ++reviewMutationSequence
+    reviewBusy.value = true
+    reviewActionError.value = undefined
+    try {
+      await requestTransport.cancelReview({ id: task.id, ...(task.status === 'running' ? { abandon: true } : {}) })
+      if (disposed || generation !== connectionSequence || requestTransport !== transport || mutation !== reviewMutationSequence) return
+      await refreshReviewState()
+    } catch (error) {
+      if (disposed || generation !== connectionSequence || requestTransport !== transport || mutation !== reviewMutationSequence) return
+      reviewActionError.value = errorMessage(error)
+    } finally {
+      if (!disposed && generation === connectionSequence && requestTransport === transport && mutation === reviewMutationSequence) {
+        reviewBusy.value = false
+      }
+    }
+  }
+
   function clearFindingSelection() {
     detailSequence++
     selectedFindingId.value = undefined
@@ -485,7 +688,9 @@ export function useInspectorWorkspace(options: UseInspectorWorkspaceOptions) {
     } catch (error) {
       if (disposed || sequence !== detailSequence) return
       detailError.value = errorMessage(error)
-      if (findings.value.items[0]?.id !== id) selectFinding(findings.value.items[0]!.id)
+      const first = findings.value.items[0]
+      if (!first) clearFindingSelection()
+      else if (first.id !== id) selectFinding(first.id)
     } finally {
       if (sequence === detailSequence) detailLoading.value = false
     }
@@ -568,6 +773,8 @@ export function useInspectorWorkspace(options: UseInspectorWorkspaceOptions) {
     viewSequence++
     detailSequence++
     auditDetailSequence++
+    reviewSequence++
+    reviewMutationSequence++
     clearTimeout(filterTimer)
     unsubscribe?.()
     unsubscribeConnection?.()
@@ -579,13 +786,16 @@ export function useInspectorWorkspace(options: UseInspectorWorkspaceOptions) {
     snapshot: shallowReadonly(snapshot), sharedState: shallowReadonly(sharedState), stale, hasSnapshot, zeroFindingsIsClean,
     runError: shallowReadonly(runError), running: shallowReadonly(running), viewLoading: shallowReadonly(viewLoading), viewError: shallowReadonly(viewError),
     detailLoading: shallowReadonly(detailLoading), detailError: shallowReadonly(detailError), editorError: shallowReadonly(editorError), exporting: shallowReadonly(exporting),
+    reviewState: shallowReadonly(reviewState), reviewPairing: shallowReadonly(reviewPairing), reviewError, reviewBusy: shallowReadonly(reviewBusy), reviewSubmitRevision: shallowReadonly(reviewSubmitRevision), reviewAvailable, reviewSelectionFull,
+    reviewSelectionLimit: INSPECTOR_REVIEW_MAX_FINDINGS,
     findings: shallowReadonly(findings), coverage: shallowReadonly(coverage), rules: shallowReadonly(rules), audit: shallowReadonly(audit),
-    selectedFindingId: shallowReadonly(selectedFindingId), selectedFinding: shallowReadonly(selectedFinding), selectedSnippet: shallowReadonly(selectedSnippet), evidenceOffset: shallowReadonly(evidenceOffset),
+    selectedFindingId: shallowReadonly(selectedFindingId), selectedFindingIds: shallowReadonly(selectedFindingIds), selectedFinding: shallowReadonly(selectedFinding), selectedSnippet: shallowReadonly(selectedSnippet), evidenceOffset: shallowReadonly(evidenceOffset),
     selectedAuditId: shallowReadonly(selectedAuditId), selectedAudit: shallowReadonly(selectedAudit), auditDiagnosticOffset: shallowReadonly(auditDiagnosticOffset),
     auditDetailLoading: shallowReadonly(auditDetailLoading), auditDetailError: shallowReadonly(auditDetailError),
     findingFilters, coverageFilters, ruleFilters, auditFilters,
     findingOffset: shallowReadonly(findingOffset), coverageOffset: shallowReadonly(coverageOffset), rulesOffset: shallowReadonly(rulesOffset), auditOffset: shallowReadonly(auditOffset),
-    initialize, refreshSnapshot, loadActiveView, selectFinding, selectAudit, runAgain, openEditor, exportReport,
+    initialize, refreshSnapshot, loadActiveView, selectFinding, toggleFindingReview, togglePageReview, clearFindingReviewSelection, selectAudit, runAgain, openEditor, exportReport,
+    loadReviewState, prepareReviewSession, cancelReviewPairing, submitReview, cancelReview,
     setFindingPage, setEvidencePage, setCoveragePage, setRulesPage, setAuditPage, setAuditDiagnosticPage
   }
 }

@@ -3,6 +3,7 @@
 export const VUE_DOCTOR_DEVFRAME_ID = 'vue-doctor' as const
 export const VUE_DOCTOR_PROTOCOL_VERSION = 1 as const
 export const VUE_DOCTOR_SHARED_STATE_KEY = 'state' as const
+export const INSPECTOR_REVIEW_MAX_FINDINGS = 100 as const
 export const VUE_DOCTOR_RPC_METHODS = {
   getSnapshot: 'getSnapshot',
   queryFindings: 'queryFindings',
@@ -14,7 +15,12 @@ export const VUE_DOCTOR_RPC_METHODS = {
   exportReport: 'exportReport',
   run: 'run',
   getSnippet: 'getSnippet',
-  openEditor: 'openEditor'
+  openEditor: 'openEditor',
+  getReviewState: 'getReviewState',
+  prepareReviewSession: 'prepareReviewSession',
+  cancelReviewPairing: 'cancelReviewPairing',
+  submitReview: 'submitReview',
+  cancelReview: 'cancelReview'
 } as const
 
 export type InspectorWorkspaceRoute = 'findings' | 'coverage' | 'rules' | 'audit'
@@ -29,6 +35,8 @@ export interface InspectorSharedState {
   revision: number
   snapshotId?: string
   status: InspectorRunStatus
+  /** Changes independently from the report snapshot revision. */
+  reviewRevision?: number
   error?: string
 }
 
@@ -119,6 +127,105 @@ export interface InspectorFindingSummary {
   package?: string
   source: string
   hasSuggestions: boolean
+}
+
+export const INSPECTOR_REVIEW_AGENTS = ['codex', 'claude-code', 'qoder', 'omp', 'opencode'] as const
+export type InspectorReviewAgent = typeof INSPECTOR_REVIEW_AGENTS[number]
+export type InspectorReviewAction = 'fix' | 'not-a-problem'
+export type InspectorReviewTaskStatus =
+  | 'queued'
+  | 'running'
+  | 'verifying'
+  | 'fixed'
+  | 'reviewed'
+  | 'needs-review'
+  | 'cancelled'
+
+export interface InspectorReviewTask {
+  id: string
+  snapshotId: string
+  action: InspectorReviewAction
+  status: InspectorReviewTaskStatus
+  findings: InspectorFindingSummary[]
+  note?: string
+  result?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export type InspectorReviewTaskSummary = Omit<InspectorReviewTask, 'findings' | 'note'> & {
+  findingCount: number
+  reviewAmbiguous?: boolean
+}
+
+export interface InspectorReviewState {
+  revision: number
+  session?: {
+    id: string
+    agent: InspectorReviewAgent
+    waiting: boolean
+  }
+  tasks: InspectorReviewTaskSummary[]
+  reviewedFindingIds: string[]
+  pairingPending: boolean
+}
+
+export interface InspectorReviewPairing {
+  code: string
+  expiresAt: string
+  revision: number
+  previousBindingId?: string
+}
+
+export interface PrepareInspectorReviewSessionRequest {
+  code?: string
+}
+
+export interface CancelInspectorReviewPairingRequest {
+  code: string
+}
+
+export interface InspectorReviewRequest {
+  bindingId: string
+  snapshotId: string
+  findingIds: string[]
+  action: InspectorReviewAction
+  note?: string
+}
+
+export interface CancelInspectorReviewRequest {
+  id: string
+  abandon?: boolean
+}
+
+export interface BindInspectorReviewSessionRequest {
+  code: string
+  agent: InspectorReviewAgent
+}
+
+export interface BindInspectorReviewSessionResult {
+  id: string
+  agent: InspectorReviewAgent
+  token: string
+}
+
+export interface WaitForInspectorReviewTaskRequest {
+  token: string
+  timeoutMs?: number
+}
+
+export interface CompleteInspectorReviewTaskRequest {
+  token: string
+  id: string
+  result?: string
+}
+
+export interface GetInspectorReviewFindingRequest {
+  token: string
+  taskId: string
+  findingId: string
+  evidenceOffset?: number
+  evidenceLimit?: number
 }
 
 export interface InspectorLocation {
@@ -326,6 +433,11 @@ export interface VueDoctorInspectorApi {
   run(request?: RunInspectorRequest): Promise<RunInspectorResult>
   getSnippet(request: GetSnippetRequest): Promise<InspectorSnippet>
   openEditor(request: OpenEditorRequest): Promise<InspectorActionResult>
+  getReviewState(request?: Record<string, never>): InspectorReviewState
+  prepareReviewSession(request?: PrepareInspectorReviewSessionRequest): InspectorReviewPairing
+  cancelReviewPairing(request: CancelInspectorReviewPairingRequest): void
+  submitReview(request: InspectorReviewRequest): InspectorReviewTaskSummary
+  cancelReview(request: CancelInspectorReviewRequest): InspectorReviewTaskSummary
 }
 
 export type InspectorProtocolErrorCode =
@@ -335,6 +447,9 @@ export type InspectorProtocolErrorCode =
   | 'run-unavailable'
   | 'run-failed'
   | 'source-unavailable'
+  | 'review-unavailable'
+  | 'review-unauthorized'
+  | 'review-conflict'
   | 'closed'
 
 export class InspectorProtocolError extends Error {
@@ -451,6 +566,81 @@ export function assertExportReportRequest(value: unknown): asserts value is Expo
   if (request.format !== 'json') invalid('format must be "json".')
 }
 
+export function assertSubmitReviewRequest(value: unknown): asserts value is InspectorReviewRequest {
+  assertStrictObject(value, ['bindingId', 'snapshotId', 'findingIds', 'action', 'note'])
+  const request = value as Record<string, unknown>
+  assertReviewBindingId(request.bindingId)
+  assertSnapshotId(request.snapshotId)
+  if (!Array.isArray(request.findingIds) || request.findingIds.length < 1 || request.findingIds.length > INSPECTOR_REVIEW_MAX_FINDINGS) {
+    invalid(`findingIds must contain between 1 and ${INSPECTOR_REVIEW_MAX_FINDINGS} finding IDs.`)
+  }
+  const findingIds = request.findingIds as unknown[]
+  if (findingIds.some(id => typeof id !== 'string' || !id.trim() || id.length > 128 || !/^[\x21-\x7e]+$/.test(id)) || new Set(findingIds).size !== findingIds.length) {
+    invalid('findingIds must contain unique compact ASCII identifiers of at most 128 characters.')
+  }
+  assertOptionalEnum(request.action, ['fix', 'not-a-problem'], 'action')
+  if (request.action === undefined) invalid('action is required.')
+  assertBoundedOptionalString(request.note, 'note', 2_000)
+}
+
+export function assertPrepareReviewSessionRequest(value: unknown): asserts value is PrepareInspectorReviewSessionRequest {
+  if (value === undefined) return
+  assertStrictObject(value, ['code'])
+  const request = value as Record<string, unknown>
+  if (request.code !== undefined) assertReviewPairingCode(request.code)
+}
+
+export function assertCancelReviewPairingRequest(value: unknown): asserts value is CancelInspectorReviewPairingRequest {
+  assertStrictObject(value, ['code'])
+  assertReviewPairingCode((value as Record<string, unknown>).code)
+}
+
+export function assertCancelReviewRequest(value: unknown): asserts value is CancelInspectorReviewRequest {
+  assertStrictObject(value, ['id', 'abandon'])
+  const request = value as Record<string, unknown>
+  assertNonEmptyString(request.id, 'id')
+  if (request.abandon !== undefined && typeof request.abandon !== 'boolean') invalid('abandon must be a boolean.')
+}
+
+export function assertBindReviewSessionRequest(value: unknown): asserts value is BindInspectorReviewSessionRequest {
+  assertStrictObject(value, ['code', 'agent'])
+  const request = value as Record<string, unknown>
+  assertReviewPairingCode(request.code)
+  assertOptionalEnum(request.agent, INSPECTOR_REVIEW_AGENTS, 'agent')
+  if (request.agent === undefined) invalid('agent is required.')
+}
+
+export function assertWaitForReviewTaskRequest(value: unknown): asserts value is WaitForInspectorReviewTaskRequest {
+  assertStrictObject(value, ['token', 'timeoutMs'])
+  const request = value as Record<string, unknown>
+  assertReviewToken(request.token)
+  if (request.timeoutMs !== undefined && (!Number.isInteger(request.timeoutMs) || Number(request.timeoutMs) < 0 || Number(request.timeoutMs) > 30_000)) {
+    invalid('timeoutMs must be an integer between 0 and 30000.')
+  }
+}
+
+export function assertCompleteReviewTaskRequest(value: unknown): asserts value is CompleteInspectorReviewTaskRequest {
+  assertStrictObject(value, ['token', 'id', 'result'])
+  const request = value as Record<string, unknown>
+  assertReviewToken(request.token)
+  assertNonEmptyString(request.id, 'id')
+  assertBoundedOptionalString(request.result, 'result', 4_000)
+}
+
+export function assertGetReviewFindingRequest(value: unknown): asserts value is GetInspectorReviewFindingRequest {
+  assertStrictObject(value, ['token', 'taskId', 'findingId', 'evidenceOffset', 'evidenceLimit'])
+  const request = value as Record<string, unknown>
+  assertReviewToken(request.token)
+  assertNonEmptyString(request.taskId, 'taskId')
+  assertNonEmptyString(request.findingId, 'findingId')
+  if (request.evidenceOffset !== undefined && (!Number.isSafeInteger(request.evidenceOffset) || Number(request.evidenceOffset) < 0)) {
+    invalid('evidenceOffset must be a non-negative safe integer.')
+  }
+  if (request.evidenceLimit !== undefined && (!Number.isSafeInteger(request.evidenceLimit) || Number(request.evidenceLimit) < 1 || Number(request.evidenceLimit) > 100)) {
+    invalid('evidenceLimit must be an integer between 1 and 100.')
+  }
+}
+
 function assertQueryBase(value: unknown, keys: readonly string[]): asserts value is InspectorQueryBase {
   assertStrictObject(value, keys)
   const request = value as Record<string, unknown>
@@ -480,6 +670,23 @@ function assertNonEmptyString(value: unknown, field: string): asserts value is s
 
 function assertOptionalString(value: unknown, field: string): void {
   if (value !== undefined && typeof value !== 'string') invalid(`${field} must be a string.`)
+}
+
+function assertBoundedOptionalString(value: unknown, field: string, maximum: number): void {
+  assertOptionalString(value, field)
+  if (typeof value === 'string' && value.length > maximum) invalid(`${field} must be at most ${maximum} characters.`)
+}
+
+function assertReviewToken(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || !/^vdt1:[A-Za-z0-9_-]{43}$/.test(value)) invalid('token is invalid.')
+}
+
+function assertReviewPairingCode(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || !/^vdp1:[A-Za-z0-9_-]{24}$/.test(value)) invalid('code is invalid.')
+}
+
+function assertReviewBindingId(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || !/^vdb1:[A-Za-z0-9_-]{24}$/.test(value)) invalid('bindingId is invalid.')
 }
 
 function assertOptionalEnum(value: unknown, values: readonly string[], field: string): void {

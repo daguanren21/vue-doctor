@@ -775,6 +775,7 @@ function formatDomainLabel(domain: NonNullable<DoctorReport['domainCoverage']>[n
     styles: 'Styles',
     interaction: 'Interaction',
     vue: 'Vue syntax and API',
+    typescript: 'TypeScript',
     vite: 'Vite',
     conventions: 'Conventions',
     unclassified: 'Unclassified'

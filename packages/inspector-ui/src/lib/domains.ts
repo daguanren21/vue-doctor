@@ -1,21 +1,20 @@
 import type { DoctorDiagnosticDomain, DoctorDomainCoverageStatus } from '@daguanren21/vue-doctor-core'
-import type { InspectorLocale, inspectorMessages } from '../i18n'
+import type { InspectorMessages } from '../i18n'
 
-type Labels = (typeof inspectorMessages)[InspectorLocale]
-
-export function domainLabel(domain: DoctorDiagnosticDomain, labels: Labels): string {
+export function domainLabel(domain: DoctorDiagnosticDomain, labels: InspectorMessages): string {
   return {
     'component-library': labels.componentLibrary,
     styles: labels.styles,
     interaction: labels.interaction,
     vue: labels.vueWriting,
+    typescript: labels.typescript,
     vite: labels.vite,
     conventions: labels.conventions,
     unclassified: labels.unclassified
   }[domain]
 }
 
-export function domainStatusLabel(status: DoctorDomainCoverageStatus, labels: Labels): string {
+export function domainStatusLabel(status: DoctorDomainCoverageStatus, labels: InspectorMessages): string {
   return {
     'not-covered': labels.domainNotCovered,
     'not-reported': labels.domainNotReported,

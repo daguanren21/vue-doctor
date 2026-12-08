@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import { basename, extname } from 'node:path'
+import { basename, extname, resolve } from 'node:path'
 import type {
   Diagnostic,
   DoctorReport,
@@ -13,6 +13,7 @@ import { resolveSourceFileWithinRoot } from './editor.js'
 import {
   assertExportReportRequest,
   assertGetFindingRequest,
+  assertGetReviewFindingRequest,
   assertGetAuditRequest,
   assertGetSnippetRequest,
   assertOpenEditorRequest,
@@ -21,6 +22,13 @@ import {
   assertQueryFindingsRequest,
   assertQueryRulesRequest,
   assertRunInspectorRequest,
+  assertBindReviewSessionRequest,
+  assertCancelReviewPairingRequest,
+  assertCancelReviewRequest,
+  assertCompleteReviewTaskRequest,
+  assertSubmitReviewRequest,
+  assertPrepareReviewSessionRequest,
+  assertWaitForReviewTaskRequest,
   InspectorProtocolError,
   VUE_DOCTOR_DEVFRAME_ID,
   VUE_DOCTOR_PROTOCOL_VERSION
@@ -28,6 +36,10 @@ import {
 import type {
   ExportReportRequest,
   ExportReportResult,
+  BindInspectorReviewSessionResult,
+  CancelInspectorReviewPairingRequest,
+  CancelInspectorReviewRequest,
+  GetInspectorReviewFindingRequest,
   GetFindingRequest,
   GetAuditRequest,
   GetSnippetRequest,
@@ -39,6 +51,13 @@ import type {
   InspectorFindingDetail,
   InspectorFindingSummary,
   InspectorPage,
+  InspectorReviewAgent,
+  InspectorReviewPairing,
+  PrepareInspectorReviewSessionRequest,
+  InspectorReviewRequest,
+  InspectorReviewState,
+  InspectorReviewTask,
+  InspectorReviewTaskSummary,
   InspectorRuleItem,
   InspectorSharedState,
   InspectorSnapshot,
@@ -51,6 +70,11 @@ import type {
   RunInspectorRequest,
   RunInspectorResult
 } from './protocol.js'
+import {
+  createReviewFingerprint,
+  InspectorReviewQueue,
+  type InspectorReviewCandidate
+} from './review-queue.js'
 
 type Awaitable<T> = T | Promise<T>
 const inspectorFacetLimit = 200
@@ -180,6 +204,7 @@ export class InspectorReportStore {
   private readonly source?: InspectorSourceService
   private readonly now: () => Date
   private readonly listeners = new Set<(state: InspectorSharedState) => void>()
+  private readonly reviewQueue: InspectorReviewQueue
   private snapshot: SnapshotData
   private revision = 1
   private runStatus: InspectorSharedState['status'] = 'idle'
@@ -195,6 +220,40 @@ export class InspectorReportStore {
     this.source = options.source
     this.now = options.now ?? (() => new Date())
     this.snapshot = createSnapshot(options.initialReport, this.now())
+    this.reviewQueue = new InspectorReviewQueue({
+      now: this.now,
+      onChange: () => this.publishState(),
+      canClaim: task => task.snapshotId === this.snapshot.id
+        && task.findings.every(finding => this.snapshot.findingById.has(finding.id)),
+      candidates: () => reviewCandidates(this.snapshot),
+      verify: async () => {
+        // Its result (including failure) predates completion; only the subsequent scan verifies this task.
+        if (this.inFlight) await this.inFlight.catch(() => undefined)
+        await this.run({ snapshotId: this.snapshot.id })
+        const report = this.snapshot.report
+        const targetFiles = report.run?.target.files.map(file => resolve(report.project.root, file)) ?? []
+        const distinctTargetFileCount = new Set(targetFiles).size
+        const checkedRules = new Set([
+          ...(report.checks ?? []),
+          ...(report.rulePacks?.flatMap(pack => pack.checks ?? []) ?? [])
+        ].filter(check => check.status === 'checked' && check.files === distinctTargetFileCount).map(check => check.ruleCode))
+        const scannedFiles = new Set(targetFiles)
+        const suppressions = (report.suppressionAudit ?? [])
+          .filter(item => item.status === 'applied')
+          .flatMap(item => item.diagnostics)
+        return {
+          coverageStatus: report.coverage.status,
+          findings: this.snapshot.findings.map(record => record.summary),
+          canConfirmMissing: finding => Boolean(
+            finding.file
+            && checkedRules.has(finding.ruleCode)
+            && scannedFiles.has(resolve(report.project.root, finding.file))
+          ),
+          isSuppressed: finding => suppressions.some(diagnostic => suppressionMatches(finding, diagnostic, report.project.root))
+        }
+      }
+    })
+    this.reviewQueue.reconcileSnapshot()
   }
 
   getSharedState(): InspectorSharedState {
@@ -203,6 +262,7 @@ export class InspectorReportStore {
       namespace: VUE_DOCTOR_DEVFRAME_ID,
       protocolVersion: VUE_DOCTOR_PROTOCOL_VERSION,
       revision: this.revision,
+      reviewRevision: this.reviewQueue.stateRevision,
       snapshotId: this.snapshot.id,
       status: this.runStatus,
       ...(this.runError ? { error: this.runError } : {})
@@ -311,26 +371,9 @@ export class InspectorReportStore {
     assertGetFindingRequest(request)
     this.assertCurrent(request.snapshotId)
     const record = this.getFindingRecord(request.id)
-    const diagnostic = record.diagnostic
     const evidenceOffset = request.evidenceOffset ?? 0
     const evidenceLimit = request.evidenceLimit ?? 20
-    return {
-      ...record.summary,
-      snapshotId: this.snapshot.id,
-      evidence: diagnostic.evidence.slice(evidenceOffset, evidenceOffset + evidenceLimit).map(item => ({ ...item, ...(item.git ? { git: { ...item.git } } : {}) })),
-      evidenceOffset,
-      evidenceLimit,
-      evidenceTotal: diagnostic.evidence.length,
-      suggestions: diagnostic.fixes.map(item => ({ title: item.title, ...(item.description ? { description: item.description } : {}) })),
-      tags: [...(diagnostic.tags ?? [])],
-      ...(diagnostic.primaryLocation ? { location: cloneLocation(diagnostic.primaryLocation) } : {}),
-      edits: (diagnostic.edits ?? []).map(edit => ({
-        file: edit.file,
-        start: { ...edit.start },
-        end: { ...edit.end },
-        newText: edit.newText
-      }))
-    }
+    return findingDetail(record, this.snapshot.id, evidenceOffset, evidenceLimit)
   }
 
   getCoverage(request: QueryCoverageRequest): InspectorCoverageResult {
@@ -401,6 +444,64 @@ export class InspectorReportStore {
     this.assertOpen()
     this.assertCurrent(snapshotId)
     return this.snapshot.report
+  }
+
+  getReviewState(): InspectorReviewState {
+    this.assertOpen()
+    return this.reviewQueue.getState()
+  }
+
+  prepareReviewSession(request?: PrepareInspectorReviewSessionRequest): InspectorReviewPairing {
+    this.assertOpen()
+    assertPrepareReviewSessionRequest(request)
+    return this.reviewQueue.preparePairing(request?.code)
+  }
+
+  cancelReviewPairing(request: CancelInspectorReviewPairingRequest): void {
+    this.assertOpen()
+    assertCancelReviewPairingRequest(request)
+    this.reviewQueue.cancelPairing(request.code)
+  }
+
+  submitReview(request: InspectorReviewRequest): InspectorReviewTaskSummary {
+    this.assertOpen()
+    assertSubmitReviewRequest(request)
+    this.assertCurrent(request.snapshotId)
+    const findings = request.findingIds.map(id => {
+      const record = this.getFindingRecord(id)
+      return findingDetail(record, this.snapshot.id, 0, Math.max(20, record.diagnostic.evidence.length))
+    })
+    return this.reviewQueue.submit(request, findings)
+  }
+
+  cancelReview(request: CancelInspectorReviewRequest): InspectorReviewTaskSummary {
+    this.assertOpen()
+    assertCancelReviewRequest(request)
+    return this.reviewQueue.cancel(request.id, request.abandon ?? false)
+  }
+
+  bindReviewSession(request: { code: string; agent: InspectorReviewAgent }): BindInspectorReviewSessionResult {
+    this.assertOpen()
+    assertBindReviewSessionRequest(request)
+    return this.reviewQueue.bind(request.code, request.agent)
+  }
+
+  waitForReviewTask(request: { token: string; timeoutMs?: number }): Promise<InspectorReviewTask | undefined> {
+    this.assertOpen()
+    assertWaitForReviewTaskRequest(request)
+    return this.reviewQueue.wait(request.token, request.timeoutMs ?? 25_000)
+  }
+
+  getReviewFinding(request: GetInspectorReviewFindingRequest): InspectorFindingDetail {
+    this.assertOpen()
+    assertGetReviewFindingRequest(request)
+    return this.reviewQueue.getFinding(request)
+  }
+
+  completeReviewTask(request: { token: string; id: string; result?: string }): Promise<InspectorReviewTask> {
+    this.assertOpen()
+    assertCompleteReviewTaskRequest(request)
+    return this.reviewQueue.complete(request)
   }
 
   exportReport(request: ExportReportRequest): ExportReportResult {
@@ -482,6 +583,7 @@ export class InspectorReportStore {
 
   close(): void {
     if (this.closed) return
+    this.reviewQueue.close()
     this.closed = true
     this.listeners.clear()
   }
@@ -503,6 +605,7 @@ export class InspectorReportStore {
       this.runStatus = 'idle'
       this.runError = undefined
       this.runStartedAt = undefined
+      this.reviewQueue.reconcileSnapshot()
       this.bump()
       return { accepted: true, revision: this.revision, snapshotId: this.snapshot.id }
     } catch (cause) {
@@ -537,6 +640,11 @@ export class InspectorReportStore {
   private bump(): void {
     if (this.closed) return
     this.revision++
+    this.publishState()
+  }
+
+  private publishState(): void {
+    if (this.closed) return
     const state = this.getSharedState()
     for (const listener of this.listeners) {
       // Transport observers cannot cancel a scan or corrupt another mount's update.
@@ -546,6 +654,55 @@ export class InspectorReportStore {
       } catch { /* An independently mounted transport may already be closed. */ }
     }
   }
+}
+
+function findingDetail(
+  record: FindingRecord,
+  snapshotId: string,
+  evidenceOffset: number,
+  evidenceLimit: number
+): InspectorFindingDetail {
+  const diagnostic = record.diagnostic
+  return {
+    ...record.summary,
+    snapshotId,
+    evidence: diagnostic.evidence.slice(evidenceOffset, evidenceOffset + evidenceLimit)
+      .map(item => ({ ...item, ...(item.git ? { git: { ...item.git } } : {}) })),
+    evidenceOffset,
+    evidenceLimit,
+    evidenceTotal: diagnostic.evidence.length,
+    suggestions: diagnostic.fixes.map(item => ({
+      title: item.title,
+      ...(item.description ? { description: item.description } : {})
+    })),
+    tags: [...(diagnostic.tags ?? [])],
+    ...(diagnostic.primaryLocation ? { location: cloneLocation(diagnostic.primaryLocation) } : {}),
+    edits: (diagnostic.edits ?? []).map(edit => ({
+      file: edit.file,
+      start: { ...edit.start },
+      end: { ...edit.end },
+      newText: edit.newText
+    }))
+  }
+}
+
+function reviewCandidates(snapshot: SnapshotData): InspectorReviewCandidate[] {
+  return snapshot.findings.map(record => ({
+    id: record.id,
+    fingerprint: createReviewFingerprint({
+      ...record.summary,
+      evidence: record.diagnostic.evidence
+    })
+  }))
+}
+
+function suppressionMatches(finding: InspectorFindingSummary, diagnostic: Diagnostic, root: string): boolean {
+  if (diagnostic.id && diagnostic.id === finding.id) return true
+  const location = diagnosticLocation(diagnostic)
+  return diagnostic.code === finding.ruleCode
+    && diagnostic.message === finding.message
+    && Boolean(finding.file && location?.file)
+    && resolve(root, finding.file!) === resolve(root, location!.file)
 }
 
 const scanDiffSampleLimit = 10
