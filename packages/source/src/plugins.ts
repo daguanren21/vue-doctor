@@ -69,8 +69,8 @@ export function analyzeProjectModuleContext(
     try {
       parseSync ??= require('oxc-parser').parseSync
       const parsed = parseSync(file, source, {
-        // Match the previous parser's JSX and typed syntax in JS-family entry files.
-        lang: /\.(?:[cm]?js|[jt]sx)$/i.test(file) ? 'tsx' : 'ts',
+        // JS entries may contain JSX, but `<` and `>` must retain JavaScript comparison semantics.
+        lang: /\.(?:[cm]?js|jsx)$/i.test(file) ? 'jsx' : /\.tsx$/i.test(file) ? 'tsx' : 'ts',
         sourceType: 'module',
         range: true,
         preserveParens: false

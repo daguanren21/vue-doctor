@@ -601,7 +601,7 @@ const lazy = () => import('./lazy')
 import { createApp } from 'vue'
 import App from './App.vue'
 import Ui from 'fixture-ui'
-const render = (title: string) => <b title={title}>{() => import('./lazy')}</b>
+const render = (title${extension === 'tsx' ? ': string' : ''}) => <b title={title}>{() => import('./lazy')}</b>
 const title = '文\u{20000}'
 Object.keys(import.meta.glob('./keys/*.js'))
 createApp((App)).use(Ui)
@@ -617,6 +617,18 @@ createApp((App)).use(Ui)
       rootComponentImport: './App.vue',
       plugins: [expect.objectContaining({ localName: 'Ui' })]
     })])
+  })
+
+  test.each(['js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts', 'tsx'])('respects the .%s grammar when inferring application roots', extension => {
+    const result = analyzeProjectModuleContext(`/fixture/main.${extension}`, `
+import { createApp } from 'vue'
+import App from './App.js'
+const limit = 2
+const matches = createApp < limit > (App)
+`)
+    expect(result.errors).toEqual([])
+    const expected = ['ts', 'mts', 'cts', 'tsx'].includes(extension) ? ['matches'] : []
+    expect(result.applications.map(app => app.appLocalName)).toEqual(expected)
   })
 
   test('preserves inline application offsets after a large CRLF template and isolates script failures', () => {
