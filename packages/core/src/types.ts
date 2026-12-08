@@ -234,6 +234,7 @@ export interface ProjectPackageContext {
 export interface ProjectContextIssue {
   code: 'entry-discovery-failed' | 'entry-parse-failed' | 'entry-import-unresolved'
     | 'application-ownership-ambiguous' | 'application-ownership-unavailable' | 'package-resolution-failed'
+    | 'component-ownership-unavailable'
   file?: string
   message: string
   targetFiles?: string[]

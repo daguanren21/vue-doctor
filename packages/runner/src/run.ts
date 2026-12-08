@@ -51,7 +51,7 @@ import { createBuiltinDoctorChecks } from './builtin-checks.js'
 import { createBuiltinRuleComposition } from './builtin-composition.js'
 import { buildProjectContext, contextualizeSourceUsage } from './context.js'
 import { finalizeDoctorReport } from './report-contract.js'
-import { isFrameworkComponentUsage } from './framework-components.js'
+import { frameworkComponentOwnership } from './framework-components.js'
 import {
   createDoctorAnalysisSession,
   type DoctorRunGenerationContext
@@ -202,7 +202,7 @@ export async function runDoctorGeneration(
     if (preparedEslint) validateProjectEslintOverrides(configuredRules, preparedEslint.hostDisabledRuleCodes)
     const source = contextualizeSourceUsage(builtContext, scannedSource.source)
     const allVueDiagnostics = scannedSource.diagnostics
-    const libraryUsages = source.components.filter((usage) => !isFrameworkComponentUsage(usage, builtContext.projectContext))
+    const libraryUsages = source.components.filter((usage) => frameworkComponentOwnership(usage, builtContext.projectContext) !== 'framework')
     const observedPackageNames = new Set([
       ...libraryUsages.flatMap((usage) => usage.origin?.package?.packageName
         ? [usage.origin.package.packageName]
