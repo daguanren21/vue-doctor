@@ -1,4 +1,4 @@
-// Generated from eslint@10.12.0 by scripts/generate-eslint-metadata.mjs; do not edit.
+// Generated from eslint@10.16.0 by scripts/generate-eslint-metadata.mjs; do not edit.
 /*
 ESLint documentation metadata is distributed under the following MIT license:
 Copyright OpenJS Foundation and other contributors, <www.openjsf.org>
@@ -23,7 +23,7 @@ THE SOFTWARE.
 */
 import type { CoreRuleMetadata } from './core-rule-metadata.js'
 
-export const eslintMetadataVersion = "10.12.0"
+export const eslintMetadataVersion = "10.16.0"
 export const eslintCoreRuleMetadata: readonly CoreRuleMetadata[] = [
   ["accessor-pairs","Enforce getter and setter pairs in objects and classes","https://eslint.org/docs/latest/rules/accessor-pairs"],
   ["array-bracket-newline","Enforce linebreaks after opening and before closing array brackets","https://eslint.org/docs/latest/rules/array-bracket-newline"],
