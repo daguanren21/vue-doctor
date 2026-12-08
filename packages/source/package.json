@@ -14,7 +14,7 @@
     }
   },
   "dependencies": {
-    "@babel/parser": "8.1.5",
+    "@babel/parser": "8.1.6",
     "@typescript-eslint/parser": "8.74.0",
     "@typescript-eslint/scope-manager": "8.74.0",
     "@typescript-eslint/visitor-keys": "8.74.0",
