@@ -14,7 +14,10 @@
     }
   },
   "dependencies": {
+    "@babel/parser": "8.1.5",
     "@typescript-eslint/parser": "8.74.0",
+    "@typescript-eslint/scope-manager": "8.74.0",
+    "@typescript-eslint/visitor-keys": "8.74.0",
     "@vue/compiler-sfc": "3.5.47",
     "espree": "11.2.0",
     "oxc-parser": "0.161.0",
