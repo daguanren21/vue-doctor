@@ -284,7 +284,7 @@ importers:
         version: 1.4.0(@devframes/hub@1.4.0(@devframes/agentic@1.4.0)(crossws@0.4.17(srvx@1.0.8))(devframe@1.4.0))(devframe@1.4.0)
       '@iconify-icons/lucide':
         specifier: ^2.0.40
-        version: 2.0.40
+        version: 2.0.41
       '@iconify/vue':
         specifier: ^5.0.6
         version: 5.0.6(vue@3.5.47(typescript@6.0.3))
@@ -1383,8 +1383,8 @@ packages:
     peerDependencies:
       stylelint: '*'
 
-  '@iconify-icons/lucide@2.0.40':
-    resolution: {integrity: sha512-9OF2Q6zgrzmdRN25H3JNq7QW1DAIIiE2P8bwGBP+2M6fFrntSLH0RNowqzH44GRazgS/8xJs1TM5Zvj9XEjDNQ==}
+  '@iconify-icons/lucide@2.0.41':
+    resolution: {integrity: sha512-c89tuNXxRcMEpxjAM3fX4Mea5R0IoHqTYy85k+AUuuYxyAWst7GRYRGiO4LUXNemtbQxZdAcQN41ojxXeNZg6A==}
 
   '@iconify/types@2.0.0':
     resolution: {integrity: sha512-+wluvCrRhXrhyOmRDJ3q8mux9JkKy5SJ/v8ol2tu4FVjyYvtEzkc/3pK15ET6RKg4b4w4BmTk1+gsCUhf21Ykg==}
@@ -6836,7 +6836,7 @@ snapshots:
       - postcss
       - tailwindcss
 
-  '@iconify-icons/lucide@2.0.40':
+  '@iconify-icons/lucide@2.0.41':
     dependencies:
       '@iconify/types': 2.0.0
 
