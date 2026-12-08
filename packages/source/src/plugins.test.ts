@@ -580,19 +580,55 @@ if (enabled) OtherVue.use(Ui)
     expect(result.vueConstructorPlugins).toHaveLength(1)
   })
 
-  test('excludes erased type imports and exports from application reachability', () => {
-    const result = analyzeProjectModuleContext('/fixture/main.ts', `
+  test.each(['ts', 'mts', 'cts'])('excludes erased type imports and exports in .%s modules', extension => {
+    const result = analyzeProjectModuleContext(`/fixture/main.${extension}`, `
 import type { Missing } from './missing'
 import { type Shape } from './shapes'
 export type { Other } from './other'
 export { type Another } from './another'
 import './effects'
 import { type Options, install } from 'runtime-library'
+const options = <Options>{}
 const lazy = () => import('./lazy')
 `)
     expect(result.imports).toEqual(['./effects', './lazy', 'runtime-library'])
     expect(result.eagerImports).toEqual(['./effects', 'runtime-library'])
     expect(result.unresolvedImports).toEqual([])
+  })
+
+  test.each(['js', 'mjs', 'cjs', 'jsx', 'tsx'])('tracks imports and UTF-16 application offsets in a .%s JSX entry', extension => {
+    const source = `
+import { createApp } from 'vue'
+import App from './App.vue'
+import Ui from 'fixture-ui'
+const render = (title${extension === 'tsx' ? ': string' : ''}) => <b title={title}>{() => import('./lazy')}</b>
+const title = '文\u{20000}'
+Object.keys(import.meta.glob('./keys/*.js'))
+createApp((App)).use(Ui)
+`
+    const result = analyzeProjectModuleContext(`/fixture/main.${extension}`, source)
+
+    expect(result.errors).toEqual([])
+    expect(result.imports).toEqual(['./App.vue', './lazy', 'fixture-ui', 'vue'])
+    expect(result.eagerImports).toEqual(['./App.vue', 'fixture-ui', 'vue'])
+    expect(result.globImports).toBeUndefined()
+    expect(result.applications).toEqual([expect.objectContaining({
+      appLocalName: `inline-${source.indexOf('createApp((App))')}`,
+      rootComponentImport: './App.vue',
+      plugins: [expect.objectContaining({ localName: 'Ui' })]
+    })])
+  })
+
+  test.each(['js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts', 'tsx'])('respects the .%s grammar when inferring application roots', extension => {
+    const result = analyzeProjectModuleContext(`/fixture/main.${extension}`, `
+import { createApp } from 'vue'
+import App from './App.js'
+const limit = 2
+const matches = createApp < limit > (App)
+`)
+    expect(result.errors).toEqual([])
+    const expected = ['ts', 'mts', 'cts', 'tsx'].includes(extension) ? ['matches'] : []
+    expect(result.applications.map(app => app.appLocalName)).toEqual(expected)
   })
 
   test('preserves inline application offsets after a large CRLF template and isolates script failures', () => {
@@ -647,8 +683,16 @@ const lookalike = other.glob('./views/*.vue')
     ])
   })
 
-  test('reports script parse failure as context evidence', () => {
-    const result = analyzeProjectModuleContext('/fixture/main.ts', 'const = broken')
+  test('does not collect imports or applications from a recovered, invalid standalone module', () => {
+    const result = analyzeProjectModuleContext('/fixture/main.ts', `
+import { createApp } from 'vue'
+import App from './App.vue'
+createApp(App)
+throw
+new Error()
+`)
+    expect(result.imports).toEqual([])
+    expect(result.eagerImports).toEqual([])
     expect(result.applications).toEqual([])
     expect(result.errors).toHaveLength(1)
   })

@@ -235,7 +235,7 @@ describe('rule execution coverage', () => {
       }
     }
 
-    const vue2 = await runRulePacks([pack], contextWithVue('^2.7.0', 'declared'))
+    const vue2 = await runRulePacks([pack], contextWithVue('2.7.16'))
     expect(executions).toBe(1)
     expect(vue2.diagnostics).toHaveLength(1)
     expect(vue2.reports[0]).toMatchObject({ coverageStatus: 'complete', checks: [{ status: 'checked' }] })
@@ -248,7 +248,9 @@ describe('rule execution coverage', () => {
       checks: [{ ruleCode: 'versioned/vue2', status: 'not-applicable' }]
     })
 
-    for (const unknownContext of [context, contextWithVue('workspace:*')]) {
+    for (const unknownContext of [
+      context, contextWithVue('workspace:*'), contextWithVue('^2.7.0', 'declared'), contextWithVue('^2.7 || ^3.4', 'declared')
+    ]) {
       const unknown = await runRulePacks([pack], unknownContext)
       expect(executions).toBe(1)
       expect(unknown.reports[0]).toMatchObject({
@@ -467,7 +469,7 @@ describe('rule execution coverage', () => {
     expect(result.reports[0]).toMatchObject({ coverageStatus: 'partial', checks: [{ status: 'unavailable' }] })
   })
 
-  test('runs known-applicable targets but reports partial applicability when another target version is unknown', async () => {
+  test.each(['checked', 'partial'] as const)('retains known results and version gaps when a mixed pack reports %s', async status => {
     const knownFile = '/fixture/apps/known/src/App.vue'
     const unknownFile = '/fixture/apps/unknown/src/App.vue'
     const pack: DoctorRulePack = {
@@ -483,8 +485,10 @@ describe('rule execution coverage', () => {
           { ...finding('partial-workspace/vue3'), file: knownFile },
           { ...finding('partial-workspace/vue3'), file: unknownFile }
         ],
-        skippedChecks: [],
-        checks: [{ ruleCode: 'partial-workspace/vue3', status: 'checked' }]
+        skippedChecks: status === 'partial'
+          ? [{ ruleCode: 'partial-workspace/vue3', file: unknownFile, required: true, reason: 'missing-capability', evidence: [] }]
+          : [],
+        checks: [{ ruleCode: 'partial-workspace/vue3', status, files: 1 }]
       })
     }
 
@@ -494,11 +498,15 @@ describe('rule execution coverage', () => {
     ]))
 
     expect(result.diagnostics.map((item) => item.file)).toEqual([knownFile])
+    expect(result.skippedChecks).toEqual(status === 'partial'
+      ? [expect.objectContaining({ file: unknownFile, ruleCode: 'partial-workspace/vue3', required: true, reason: 'missing-capability' })]
+      : [])
     expect(result.reports[0]).toMatchObject({
       coverageStatus: 'partial',
       checks: [{
         ruleCode: 'partial-workspace/vue3',
         status: 'partial',
+        files: 1,
         reason: expect.stringContaining('some target files')
       }]
     })

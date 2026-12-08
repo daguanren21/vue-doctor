@@ -23,6 +23,8 @@ ESLint 规则默认关闭。`vue-doctor rules list` 和 `vue-doctor rules explai
 
 Vue 小版本持续增加新 API。旧写法往往还能编译，build 不会提醒团队更新。Vue Doctor 按项目实际安装的 Vue 版本给出迁移建议。
 
+每个工作区包使用它能解析到的 Vue 安装版本。`dependencies` 或 `peerDependencies` 中的声明会保留在 inventory 中，但不能证明运行时版本。缺少安装版本时，依赖版本的检查会报告证据不足，不依赖版本的检查仍会运行。
+
 Vue 3.5 增加了 [`useTemplateRef()`](https://vuejs.org/guide/essentials/template-refs.html#accessing-the-refs)。以前用 `ref(null)` 保存 DOM 引用仍然可以运行：
 
 ```vue

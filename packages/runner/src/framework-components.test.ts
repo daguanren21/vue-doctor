@@ -167,6 +167,29 @@ import { TransitionGroup } from 'foreign-ui'
     expect(gateFails).toBe(false)
   })
 
+  test('does not apply a foreign contract to a potentially reserved tag without installed Vue evidence', async () => {
+    const root = await createProject(`<script setup>import { TransitionGroup, Widget } from 'foreign-ui'</script>
+<template><TransitionGroup /><Widget /></template>`, {
+      vueVersion: null, packages: { 'foreign-ui': { version: '1.0.0', components: ['TransitionGroup', 'Widget'] } }
+    })
+    await writeFile(join(root, 'package.json'), JSON.stringify({
+      peerDependencies: { vue: '^2.7 || ^3.4' }, dependencies: { 'foreign-ui': '1.0.0' }
+    }))
+    await writeFile(join(root, 'node_modules/foreign-ui/web-types.json'), JSON.stringify({
+      contributions: { html: { elements: ['TransitionGroup', 'Widget'].map(name => ({
+        name, attributes: [{ name: 'label', required: true, type: 'string' }]
+      })) } }
+    }))
+    const { observed, report } = await runProject(root, { ui: { libraries: ['foreign-ui'] } })
+    expect(observed.map(({ usage, ownership }) => [usage.tag, ownership.status])).toEqual([
+      ['TransitionGroup', 'unmatched'], ['Widget', 'matched']
+    ])
+    expect(report.diagnostics.filter(d => d.code === 'component-prop-required-missing')).toHaveLength(1)
+    expect(report.coverage.source).toMatchObject({
+      status: 'partial', contextIssues: [expect.objectContaining({ code: 'component-ownership-unavailable', file: join(root, 'src/Example.vue') })]
+    })
+  })
+
   test.each([
     '<template><UnknownGlobal /></template>',
     '<template><Transition-group /></template>',

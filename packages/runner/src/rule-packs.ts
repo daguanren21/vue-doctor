@@ -94,15 +94,20 @@ export async function runRulePacks(
       if (selected.status === 'runnable') diagnostics.push(diagnostic)
     }
     let incomplete = false
-    const acceptedSkips = result.skippedChecks.filter((skipped) => {
+    const requiredSkips = new Map<string, DoctorRulePackResult['skippedChecks'][number]>()
+    for (const skipped of result.skippedChecks) {
       if (!declared.has(skipped.ruleCode)) throw new Error(`Rule pack ${pack.name} skipped undeclared rule ${skipped.ruleCode}.`)
       const definition = definitionsByCode.get(skipped.ruleCode)!
+      const ruleSelection = selection(definition)
+      if (ruleSelection.status !== 'runnable') continue
       const selected = skipped.file
         ? selectRule(definition, context.rules, versionContextForFile(versionContext, skipped.file))
-        : selection(definition)
-      return selected.status === 'runnable'
-    })
-    for (const skipped of acceptedSkips) {
+        : ruleSelection
+      if (selected.status === 'disabled' || selected.status === 'not-applicable') continue
+      // Keep per-file version gaps without overriding the rule's partial coverage.
+      if (skipped.required && !(selected.status === 'unavailable' && ruleSelection.incompleteReason)) {
+        requiredSkips.set(skipped.ruleCode, skipped)
+      }
       skippedChecks.push(skipped)
       incomplete ||= skipped.required
     }
@@ -112,7 +117,6 @@ export async function runRulePacks(
       if (byCode.has(check.ruleCode)) throw new Error(`Rule pack ${pack.name} repeated check status for ${check.ruleCode}.`)
       byCode.set(check.ruleCode, check)
     }
-    const requiredSkips = new Map(acceptedSkips.filter((skip) => skip.required).map((skip) => [skip.ruleCode, skip]))
     const checks = pack.rules.map((rule): DoctorRuleCheck => {
       const selected = selection(rule)
       if (selected.status !== 'runnable') {
@@ -198,14 +202,13 @@ function normalizeVersionContext(
 }
 
 function createRulePackVersionContext(context: DoctorRulePackContext): InternalRulePackVersionContext {
-  const vueVersion = context.inventory.vue?.installedVersion ?? context.inventory.vue?.declaredVersion
+  const vueVersion = context.inventory.vue?.installedVersion
   const targetFiles = context.targetFiles?.files ?? context.source.files
   const files = targetFiles.length > 0 ? targetFiles : undefined
   const vueVersions: Record<string, string | undefined> = {}
   for (const file of targetFiles) vueVersions[file] = vueVersion
   const packageVersions = context.projectContext?.packages.map((packageContext) => {
     const packageVueVersion = packageContext.inventory.vue?.installedVersion
-      ?? packageContext.inventory.vue?.declaredVersion
     for (const file of packageContext.targetFiles) vueVersions[file] = packageVueVersion
     return { root: packageContext.root, vueVersion: packageVueVersion }
   })

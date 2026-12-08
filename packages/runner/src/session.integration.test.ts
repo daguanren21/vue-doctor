@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DoctorRulePack } from '@daguanren21/vue-doctor-core'
@@ -10,6 +10,60 @@ async function writeJson(path: string, value: unknown) {
 }
 
 describe('real Doctor analysis sessions', () => {
+  test('keeps runtime checks scoped to the installed Vue of each target across runs', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'vue-doctor-runtime-'))
+    const ruleCode = 'vue-watch-once-unsupported'
+    const declaredVersion = '^2.7 || ^3.4'
+    const config = { gitAttribution: false, eslint: { mode: 'off' as const } }
+    const session = createDoctorAnalysisSession({ root, config })
+    async function installVue(dir: string, version: string) {
+      const pkg = join(dir, 'node_modules/vue')
+      await mkdir(pkg, { recursive: true })
+      await writeJson(join(pkg, 'package.json'), { name: 'vue', version })
+    }
+    try {
+      const peer = join(root, 'peer')
+      const legacy = join(root, 'legacy')
+      const modern = join(root, 'modern')
+      const appFile = (dir: string) => join(dir, 'App.vue')
+      await writeJson(join(root, 'package.json'), { private: true })
+      for (const dir of [legacy, modern, peer]) {
+        await mkdir(dir)
+        await writeJson(join(dir, 'package.json'), { peerDependencies: { vue: declaredVersion } })
+        await writeFile(appFile(dir), `<script setup>import { ref, watch } from 'vue'; watch(ref(0), () => {}, { once: true })</script>`)
+      }
+      await installVue(legacy, '2.7.16')
+      await installVue(modern, '3.5.13')
+      const project = await runDoctor({ root: peer, config })
+      expect(project.inventory.vue).toMatchObject({ source: 'declared', declaredVersion })
+      expect(project.project.vueFramework).toBe('unknown')
+      expect(project.project.vueVersion).toBeUndefined()
+      expect(project.checks?.find(check => check.ruleCode === ruleCode)?.status).toBe('unavailable')
+      expect(project.diagnostics.filter(d => d.code === ruleCode)).toEqual([])
+      for (const dir of [legacy, modern]) {
+        const report = await runDoctor({ root: dir, config })
+        expect(report.checks?.find(check => check.ruleCode === ruleCode)).toMatchObject({ status: 'checked', files: 1 })
+        expect(report.diagnostics.filter(d => d.code === ruleCode).map(d => d.file)).toEqual(dir === legacy ? [appFile(dir)] : [])
+      }
+
+      const mixed = await session.run()
+      expect(mixed.checks?.find(check => check.ruleCode === ruleCode)).toMatchObject({ status: 'partial', files: 2 })
+      expect(mixed.diagnostics.filter(d => d.code === ruleCode).map(d => d.file)).toEqual([appFile(legacy)])
+      expect(mixed.skippedChecks?.filter(s => s.ruleCode === ruleCode)).toEqual([
+        expect.objectContaining({ file: appFile(peer), required: true, reason: 'missing-capability' })
+      ])
+
+      await installVue(peer, '2.7.16')
+      const installed = await session.run()
+      expect(installed.checks?.find(check => check.ruleCode === ruleCode)).toMatchObject({ status: 'checked', files: 3 })
+      expect(installed.skippedChecks?.filter(s => s.ruleCode === ruleCode)).toEqual([])
+      expect(installed.diagnostics.filter(d => d.code === ruleCode).map(d => d.file).sort()).toEqual([appFile(legacy), appFile(peer)])
+    } finally {
+      await session.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test('reloads executable config and changed source on every completed run', async () => {
     const root = await mkdtemp(join(tmpdir(), 'vue-doctor-real-session-'))
     await mkdir(join(root, 'src'), { recursive: true })

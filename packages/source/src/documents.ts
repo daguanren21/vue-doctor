@@ -1,8 +1,8 @@
 import { readFile } from 'node:fs/promises'
 import { extname, resolve } from 'node:path'
-import tsParser from '@typescript-eslint/parser'
 import { discoverSourceFiles } from './files.js'
 import { parseVueSource } from './sfc.js'
+import { getTypeScriptParser } from './typescript-parser.js'
 import type {
   ParsedVueSource,
   ReadSourceDocumentsOptions,
@@ -68,7 +68,7 @@ export function createSourceDocument(
   }
   if (['js', 'ts', 'jsx', 'tsx', 'mjs', 'cjs', 'mts', 'cts'].includes(language)) {
     try {
-      tsParser.parse(text, {
+      getTypeScriptParser().parse(text, {
         filePath: file,
         sourceType: 'module',
         ecmaVersion: 'latest',

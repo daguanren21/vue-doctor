@@ -21,7 +21,7 @@ import {
   type ComponentUsageContractMatch
 } from '@daguanren21/vue-doctor-rule-pack-component-library'
 import type { VueComponentUsage, VueSourceUsageReport } from '@daguanren21/vue-doctor-source'
-import { isFrameworkComponentUsage } from './framework-components.js'
+import { frameworkComponentOwnership } from './framework-components.js'
 
 export interface AnalyzeComponentLibrariesOptions {
   source: VueSourceUsageReport
@@ -78,14 +78,21 @@ export async function analyzeComponentLibraries(
   const states = new Map(candidates.map((candidate) => [candidate, createCandidateState(candidate)]))
   const matches: ComponentUsageContractMatch[] = []
   const ownership: ComponentOwnership[] = []
+  const unresolvedCompilerFiles = new Set<string>()
 
   for (const usage of options.source.components) {
-    if (isFrameworkComponentUsage(usage, options.projectContext)) {
+    const framework = frameworkComponentOwnership(usage, options.projectContext)
+    if (framework === 'framework') {
       ownership.push({ status: 'unmatched', candidates: [] })
       continue
     }
     const scopedCandidates = candidatesForUsage(usage, candidates, options.projectContext)
     const decision = chooseLibrary(usage, scopedCandidates, pluginsForUsage(usage, options.source.globalPlugins))
+    if (framework === 'unresolved' && decision.kind !== 'unmatched') {
+      unresolvedCompilerFiles.add(usage.file)
+      ownership.push({ status: 'unmatched', candidates: [] })
+      continue
+    }
 
     if (decision.kind === 'match') {
       const state = states.get(decision.candidate)!
@@ -149,7 +156,13 @@ export async function analyzeComponentLibraries(
 
   const failedFiles = deriveSourceFailures(options.source)
   const discoveryIssues = options.source.discoveryIssues ?? []
-  const contextIssues = options.contextIssues ?? []
+  const contextIssues: ProjectContextIssue[] = [...(options.contextIssues ?? [])]
+  for (const file of unresolvedCompilerFiles) {
+    contextIssues.push({
+      code: 'component-ownership-unavailable', file, targetFiles: [file],
+      message: 'The installed Vue version is unknown; compiler-reserved tags cannot be attributed to a component library.'
+    })
+  }
   const sourceStatus: CoverageStatus = failedFiles.length > 0 || discoveryIssues.length > 0 || contextIssues.length > 0
     ? 'partial'
     : 'complete'

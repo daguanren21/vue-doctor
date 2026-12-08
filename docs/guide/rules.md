@@ -23,6 +23,8 @@ The isolated built-in ESLint engine initializes only for a selected, executable 
 
 Vue adds APIs across minor versions. Older patterns can still compile, so a build may not flag a migration opportunity. Vue Doctor gates migration hints by the installed Vue version.
 
+Each workspace package uses the Vue installation it resolves. A dependency or peer declaration is recorded in the inventory, but is not proof of a runtime version. Without an installed version, version-dependent checks report missing evidence; version-independent checks still run.
+
 For example, Vue 3.5 introduced [`useTemplateRef()`](https://vuejs.org/guide/essentials/template-refs.html#accessing-the-refs). A template ref declared with `ref(null)` still works:
 
 ```vue

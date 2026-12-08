@@ -1,8 +1,8 @@
-import tsParser from '@typescript-eslint/parser'
 import { parse as parseSfcDescriptor } from '@vue/compiler-sfc'
 import { parseForESLint } from 'vue-eslint-parser'
 import { extname } from 'node:path'
-import { templateParser } from './template-parser.js'
+import { vueParsers } from './sfc.js'
+import { getTypeScriptParser } from './typescript-parser.js'
 
 const DIRECTIVE_PREFIX = 'vue-doctor-disable-'
 const DIRECTIVE_PATTERN = /^(vue-doctor-disable-(line|next-line))\s+(\S+)\s+--\s+(.+?)\s*$/
@@ -81,7 +81,7 @@ function extractHtmlSuppressions(file: string, source: string): SourceSuppressio
     const parsed = parseForESLint(`${prefix}${sanitizeHtmlForTemplate(source)}\n</template>`, {
       sourceType: 'module',
       ecmaVersion: 'latest',
-      parser: { js: 'espree', jsx: 'espree', ts: tsParser, tsx: tsParser, '<template>': templateParser }
+      parser: vueParsers
     }) as unknown as { ast: { templateBody?: { comments?: ParserComment[]; errors?: unknown[] } } }
     const errors = (parsed.ast.templateBody?.errors ?? []).filter((error) => !isIgnorableTemplateError(error))
     if (errors.length > 0) return failedScan(file, source, parseFailureMessage(errors[0]))
@@ -123,7 +123,7 @@ function extractStandaloneStyleSuppressions(file: string, source: string, extens
 
 function extractScriptSuppressions(file: string, source: string): SourceSuppressionScan {
   try {
-    const ast = tsParser.parse(source, {
+    const ast = getTypeScriptParser().parse(source, {
       sourceType: 'module',
       ecmaVersion: 'latest',
       filePath: file,
@@ -145,13 +145,7 @@ function extractVueSuppressions(file: string, source: string): SourceSuppression
     const parsed = parseForESLint(source, {
       sourceType: 'module',
       ecmaVersion: 'latest',
-      parser: {
-        js: 'espree',
-        jsx: 'espree',
-        ts: tsParser,
-        tsx: tsParser,
-        '<template>': templateParser
-      }
+      parser: vueParsers
     }) as unknown as {
       ast: {
         comments?: ParserComment[]

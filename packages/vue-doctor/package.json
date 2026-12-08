@@ -68,6 +68,8 @@
     "@devframes/hub": "1.4.0",
     "@devframes/hub-ui": "1.4.0",
     "@typescript-eslint/parser": "8.74.0",
+    "@typescript-eslint/scope-manager": "8.74.0",
+    "@typescript-eslint/visitor-keys": "8.74.0",
     "@vue/compiler-sfc": "3.5.47",
     "@vue/shared": "3.5.47",
     "agent-install": "^0.0.8",

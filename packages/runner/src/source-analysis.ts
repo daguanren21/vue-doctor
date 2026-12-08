@@ -28,7 +28,7 @@ import {
   type SourceTextFact
 } from './source-workspace.js'
 
-const sourceCacheNamespace = 'source-v37'
+const sourceCacheNamespace = 'source-v38'
 const defaultParallelThreshold = 512
 const defaultParallelMinBytes = 1_000_000
 const diagnosticSourceExtensions = new Set(['.vue', '.js', '.mjs', '.cjs', '.ts', '.tsx'])

@@ -21,7 +21,7 @@ import {
 import { access, readFile, readdir, realpath, stat } from 'node:fs/promises'
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { escapePath, glob } from 'tinyglobby'
-import { isFrameworkComponentUsage } from './framework-components.js'
+import { frameworkComponentOwnership } from './framework-components.js'
 
 const moduleExtensions = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.vue'] as const
 const ignoredDirectories = new Set([
@@ -93,7 +93,7 @@ export async function buildProjectContext(options: BuildProjectContextOptions): 
   const vueVersions: Record<string, string | undefined> = {}
 
   for (const group of groups) {
-    const vueVersion = group.inventory.vue?.installedVersion ?? group.inventory.vue?.declaredVersion
+    const vueVersion = group.inventory.vue?.installedVersion
     for (const target of group.targets) vueVersions[target] = vueVersion
     const candidates = await discoverEntryCandidates(group.root, issues, group.targets)
     const graph = await readEntryGraph(group, candidates, issues)
@@ -139,7 +139,7 @@ export function contextualizeSourceUsage(
   })
   const relevantUnownedFiles = [...new Set(components
     .filter((usage) => usage.origin === undefined && usage.applicationId === undefined
-      && !isFrameworkComponentUsage(usage, built.projectContext))
+      && frameworkComponentOwnership(usage, built.projectContext) !== 'framework')
     .map((usage) => usage.file))]
   const ownershipIssues = relevantUnownedFiles.map((file): ProjectContextIssue => {
     const roots = built.projectContext.applications.filter((application) => application.rootComponentFiles.includes(file))

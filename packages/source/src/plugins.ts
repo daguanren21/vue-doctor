@@ -1,4 +1,5 @@
-import tsParser from '@typescript-eslint/parser'
+import { createRequire } from 'node:module'
+import type { parseSync as parseOxc } from 'oxc-parser'
 import { collectScriptBindingFacts, resolveImportedBinding, resolveLexicalBinding, type LexicalBindingFact, type ScriptBindingFacts } from './bindings.js'
 import { collectPackageImports } from './origins.js'
 import { parseVueScriptContext } from './sfc.js'
@@ -10,6 +11,9 @@ import type {
   VueGlobalPluginUsage,
   VuePackageReference
 } from './types.js'
+
+const require = createRequire(import.meta.url)
+let parseSync: typeof parseOxc
 
 type AstNode = {
   type?: string
@@ -63,13 +67,17 @@ export function analyzeProjectModuleContext(
     errors.push(...parsed.errors)
   } else {
     try {
-      programs.push(tsParser.parse(source, {
+      parseSync ??= require('oxc-parser').parseSync
+      const parsed = parseSync(file, source, {
+        // JS entries may contain JSX, but `<` and `>` must retain JavaScript comparison semantics.
+        lang: /\.(?:[cm]?js|jsx)$/i.test(file) ? 'jsx' : /\.tsx$/i.test(file) ? 'tsx' : 'ts',
         sourceType: 'module',
-        ecmaVersion: 'latest',
-        filePath: file,
         range: true,
-        ecmaFeatures: { jsx: /\.[jt]sx$/i.test(file) }
-      }) as unknown as AstNode)
+        preserveParens: false
+      })
+      const error = parsed.errors[0]
+      if (error) errors.push(error.message)
+      else programs.push(parsed.program as unknown as AstNode)
     } catch (error) {
       errors.push(error instanceof Error ? error.message : String(error))
     }

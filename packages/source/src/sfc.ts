@@ -1,7 +1,8 @@
-import tsParser from '@typescript-eslint/parser'
+import type * as TypeScriptParser from '@typescript-eslint/parser'
 import { parse as parseSfcDescriptor, type SFCDescriptor } from '@vue/compiler-sfc'
 import { parse as parseJavaScript, parseForESLint } from 'vue-eslint-parser'
 import { templateParser } from './template-parser.js'
+import { getTypeScriptParser } from './typescript-parser.js'
 import type {
   ParsedVueDocument,
   ParsedVueSource,
@@ -10,6 +11,19 @@ import type {
   SourceDocumentBlock
 } from './types.js'
 
+export const vueParsers: {
+  js: string
+  jsx: string
+  readonly ts: typeof TypeScriptParser
+  readonly tsx: typeof TypeScriptParser
+  '<template>': typeof templateParser
+} = {
+  js: 'espree',
+  jsx: 'espree',
+  get ts() { return getTypeScriptParser() },
+  get tsx() { return getTypeScriptParser() },
+  '<template>': templateParser
+}
 
 interface ParsedBlock {
   result: SourceBlockResult
@@ -245,13 +259,7 @@ function parseTemplateBlock(content: string | undefined, lang: string | undefine
       sourceType: 'module',
       ecmaVersion: 'latest',
       ecmaFeatures: { jsx: true },
-      parser: {
-        js: 'espree',
-        jsx: 'espree',
-        ts: tsParser,
-        tsx: tsParser,
-        '<template>': templateParser
-      }
+      parser: vueParsers
     })
     const templateErrors = ((parsed.ast.templateBody as { errors?: unknown[] } | undefined)?.errors ?? [])
       .filter((error) => !isValidVueRecovery(error, source))
@@ -298,7 +306,7 @@ function parseScriptBlock(
 
   try {
     const ast = lang === 'ts' || lang === 'tsx'
-      ? tsParser.parse(content, {
+      ? getTypeScriptParser().parse(content, {
           sourceType: 'module',
           ecmaVersion: 'latest',
           filePath: scriptFilePath(file, lang),
