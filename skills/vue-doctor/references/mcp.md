@@ -10,6 +10,12 @@ Read `vue-doctor_help` and `vue-doctor_get-overview` before proposing a fix. Use
 
 If the intended instance is absent, explain that the host must be running or use the CLI/report workflow. An open browser is not required for Doctor's Node tools. Do not select an unrelated project to make a tool available.
 
+## Claim an Inspector review from the current session
+
+When the user gives you an Inspector pairing code, use the live Devframe instance of their project. Call `vue-doctor_bind-review-session` with the code and your Agent kind. Keep the returned token in this session and use it to call `vue-doctor_wait-for-review-task`. Continue to wait only while the user wants this session to receive review tasks. If the claim response is lost, call the same tool with the same token to recover the running task.
+
+Read each selected finding using `vue-doctor_get-review-finding` with the token, task ID, and finding ID. This reads the task’s captured evidence after later scans. For a Fix batch, edit the corresponding source with your own tools. For a non-issue batch, review the selected evidence and explain your judgment. Changing source, rules, or suppression for a non-issue requires separate authorization. Call `vue-doctor_complete-review-task` with the token, task ID, and a short result. This tool rescans Fix batches and reports the new verification status. Report that status as returned.
+
 ## Investigate a completed snapshot
 
 1. Check coverage and required skipped checks. A zero-result filter or zero active findings with partial/blocked coverage is incomplete knowledge.

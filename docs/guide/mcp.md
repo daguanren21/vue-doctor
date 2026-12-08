@@ -50,6 +50,17 @@ Resources `devframe://resource/vue-doctor%3Ahelp` and `devframe://resource/vue-d
 
 The MCP tools inspect diagnostics; they do not apply edits, open an editor, or export the complete report into the agent's context. The agent makes an authorized source change with its own file tools, then explicitly rescans. The result compares the previous and new snapshots, including finding changes and coverage. Concurrent rescans share work, and a failed scan retains the last completed snapshot. The latest successful comparison remains queryable after reconnecting. Use the CLI JSON report when a complete, durable artifact is needed.
 
+## Review Inspector findings in the current session
+
+Connect the current Agent session to the same running Inspector through Devframe. Choose **Pair Agent** in Inspector and give its code to that Agent session. Codex, Claude Code, Qoder CLI, OMP, and OpenCode use the same MCP workflow.
+
+1. Call `vue-doctor_bind-review-session` with the pairing code and Agent kind. Keep the returned token in that session.
+2. Call `vue-doctor_wait-for-review-task` with the token. A waiting call receives the next batch as soon as you submit it. A queued batch remains available for the paired session while Inspector runs. If a claim response is lost, call the same tool with the same token to recover the running task.
+3. Read the selected findings with `vue-doctor_get-review-finding`, passing the token, task ID, and finding ID. The tool reads the evidence captured at submission, even if the Inspector report has since been rescanned. For **Fix**, change only the selected findings. For **Mark as non-issue**, inspect the evidence and record the review reason in your result. Rule or suppression changes need their own authorization.
+4. Call `vue-doctor_complete-review-task` with the task ID, token, and result. Doctor checks Fix batches with a fresh scan. Inspector updates as the task and report change.
+
+The queue and pairing belong to the running Inspector. After restarting Inspector, pair the session again. Headless `vue-doctor mcp` has a separate report store, so connect through the live Inspector for review.
+
 ## Install the agent skill
 
 With `@daguanren21/vue-doctor` installed in the consuming project, install its bundled skill into local coding agents:
@@ -57,8 +68,12 @@ With `@daguanren21/vue-doctor` installed in the consuming project, install its b
 ```bash
 pnpm exec vue-doctor install
 pnpm exec vue-doctor install --agent claude-code --agent cursor
+pnpm exec vue-doctor install --agent qoder
+pnpm exec vue-doctor install --agent pi
 pnpm exec vue-doctor install --all-agents
 pnpm exec vue-doctor install agents
 ```
+
+Use `--agent qoder` for Qoder CLI. For OMP, run `--agent pi` from the project root to copy the skill into `.agents/skills`. OMP reads that directory when its project Agents provider is enabled. See [OMP skill sources](https://github.com/can1357/oh-my-pi/blob/main/docs/skills.md#source-toggles-and-filtering).
 
 This copies the bundled `vue-doctor` skill into each agent skills directory so agents can triage Vue Doctor findings consistently after code changes.

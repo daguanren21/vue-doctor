@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, shallowRef, useTemplateRef } from 'vue'
 import { Icon } from '@iconify/vue'
+import type { DoctorDiagnosticDomain } from '@daguanren21/vue-doctor-core'
 import type { InspectorSnapshot } from '@daguanren21/vue-doctor-inspector-protocol'
 import type { InspectorFindingFilters } from '../../composables/useInspectorWorkspace'
 import type { InspectorMessages } from '../../i18n'
 import { inspectorIcons } from '../../lib/icons'
+import { domainLabel } from '../../lib/domains'
 import { inspectorButton } from '../../lib/variants'
 import InspectorSelect from '../workspace/InspectorSelect.vue'
 
@@ -38,6 +40,10 @@ const ruleOptions = computed(() => [
 const packageOptions = computed(() => [
   { value: '', label: props.labels.all, count: props.snapshot.counts.findings },
   ...props.snapshot.facets.packages.map(entry => ({ value: entry.value, label: entry.value, count: entry.count }))
+])
+const sourceOptions = computed(() => [
+  { value: '', label: props.labels.all, count: props.snapshot.counts.findings },
+  ...props.snapshot.facets.sources.map(entry => ({ value: entry.value, label: entry.value, count: entry.count }))
 ])
 </script>
 
@@ -90,7 +96,7 @@ const packageOptions = computed(() => [
         :aria-pressed="filters.domain === entry.value"
         @click="emit('filter', { domain: entry.value })"
       >
-        <span class="finding-filters__value">{{ entry.value }}</span><span class="num">{{ entry.count }}</span>
+        <span class="finding-filters__value">{{ domainLabel(entry.value as DoctorDiagnosticDomain, labels) }}</span><span class="num">{{ entry.count }}</span>
       </button>
     </section>
 
@@ -98,6 +104,7 @@ const packageOptions = computed(() => [
       <InspectorSelect :model-value="filters.confidence" :label="labels.confidenceLabel" :icon="inspectorIcons.shieldCheck" neutral-value="all" :options="confidenceOptions" @update:model-value="emit('filter', { confidence: $event as InspectorFindingFilters['confidence'] })" />
       <InspectorSelect :model-value="filters.rule" :label="labels.rule" :icon="inspectorIcons.rule" :options="ruleOptions" searchable :search-placeholder="labels.searchRules" :empty-label="labels.noSelectMatches" @update:model-value="emit('filter', { rule: $event })" />
       <InspectorSelect :model-value="filters.package" :label="labels.packageFilter" :icon="inspectorIcons.package" :options="packageOptions" searchable :search-placeholder="labels.searchPackages" :empty-label="labels.noSelectMatches" @update:model-value="emit('filter', { package: $event })" />
+      <InspectorSelect :model-value="filters.source" :label="labels.rulePack" :icon="inspectorIcons.rule" :options="sourceOptions" searchable :search-placeholder="labels.searchRulePacks" :empty-label="labels.noSelectMatches" @update:model-value="emit('filter', { source: $event })" />
     </section>
 
     <label class="finding-filters__toggle">

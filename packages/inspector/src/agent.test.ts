@@ -25,11 +25,15 @@ describe('Vue Doctor agent surface', () => {
       'vue-doctor:get-suppression',
       'vue-doctor:get-source-context',
       'vue-doctor:rescan',
-      'vue-doctor:get-last-scan-diff'
+      'vue-doctor:get-last-scan-diff',
+      'vue-doctor:bind-review-session',
+      'vue-doctor:wait-for-review-task',
+      'vue-doctor:get-review-finding',
+      'vue-doctor:complete-review-task'
     ])
     expect([...surface.tools.values()].every(tool => tool.inputSchema && tool.outputSchema)).toBe(true)
     expect(surface.tools.get('vue-doctor:rescan')).toMatchObject({ safety: 'action' })
-    expect([...surface.tools.values()].filter(tool => tool.safety === 'action')).toHaveLength(1)
+    expect([...surface.tools.values()].filter(tool => tool.safety === 'action')).toHaveLength(4)
     expect([...surface.resources.keys()]).toEqual(['vue-doctor:help', 'vue-doctor:overview'])
     expect([...surface.resources.values()].map(resource => resource.uri)).toEqual([undefined, undefined])
     expect(surface.resources.get('vue-doctor:help')?.read()).toEqual(expect.objectContaining({ text: VUE_DOCTOR_AGENT_HELP }))
@@ -64,6 +68,71 @@ describe('Vue Doctor agent surface', () => {
     expect((firstPage.response as any).mcpResultBytes).toBe(Buffer.byteLength(JSON.stringify(adapterResult)))
     const invalid = await invoke(tools, 'vue-doctor:list-findings', { snapshotId, limit: 51 })
     expect(invalid).toMatchObject({ ok: false, snapshotId, error: { code: 'invalid-request' } })
+  })
+
+  test('binds the exact Agent session and returns every selected finding ID for maximum batches', async () => {
+    const diagnostics = Array.from({ length: 100 }, (_, index) => diagnostic({
+      id: `vd1:batch-${index}`,
+      code: `fixture/rule-${index}`,
+      message: `Finding ${index} ${'x'.repeat(2_000)}`,
+      file: `/workspace/src/file-${index}.vue`
+    }))
+    const store = new InspectorReportStore({ initialReport: report('/workspace', diagnostics) })
+    const { tools } = agentSurface(store)
+    const pairing = store.prepareReviewSession()
+    const bound = await invoke(tools, 'vue-doctor:bind-review-session', { code: pairing.code, agent: 'claude-code' })
+    const token = (bound.binding as { token: string }).token
+    expect(token).toMatch(/^vdt1:/)
+    expect(JSON.stringify(store.getReviewState())).not.toContain(token)
+    const snapshot = store.getSnapshot()
+    const findings = [
+      ...store.queryFindings({ snapshotId: snapshot.snapshotId, limit: 50 }).items,
+      ...store.queryFindings({ snapshotId: snapshot.snapshotId, offset: 50, limit: 50 }).items
+    ]
+    store.submitReview({ bindingId: (bound.binding as { id: string }).id, snapshotId: snapshot.snapshotId, findingIds: findings.map(finding => finding.id), action: 'fix' })
+
+    const claimed = await invoke(tools, 'vue-doctor:wait-for-review-task', { token, timeoutMs: 0 })
+    expect((claimed.task as any).findingIds).toEqual(findings.map(finding => finding.id))
+    expect((claimed.task as any).findingIds).toHaveLength(100)
+    expect((claimed.task as any).findings.length).toBeLessThanOrEqual(20)
+    expect((claimed.task as any).findingsTruncated).toBe(true)
+    expect(Buffer.byteLength(JSON.stringify(claimed))).toBeLessThanOrEqual(24 * 1024)
+    const captured = await invoke(tools, 'vue-doctor:get-review-finding', {
+      token,
+      taskId: (claimed.task as any).id,
+      findingId: findings[99]!.id
+    })
+    expect(captured).toMatchObject({ finding: { id: findings[99]!.id, snapshotId: snapshot.snapshotId } })
+  })
+
+  test('flags a byte-trimmed preview and pages the omitted finding’s evidence without skipping entries', async () => {
+    const findingIds = Array.from({ length: 20 }, (_, index) => `vd1:preview-${index}`)
+    const findingId = findingIds.at(-1)!
+    const evidence = Array.from({ length: 21 }, (_, index) => ({ kind: 'source', line: index + 1 }))
+    const diagnostics = findingIds.map(id => diagnostic({
+      id, message: '界'.repeat(510), evidence: id === findingId ? evidence : []
+    }))
+    const store = new InspectorReportStore({ initialReport: report('/workspace', diagnostics) })
+    const { tools } = agentSurface(store)
+    const { token, id: bindingId } = store.bindReviewSession({ code: store.prepareReviewSession().code, agent: 'codex' })
+    const { id: taskId } = store.submitReview({ bindingId, snapshotId: store.getSnapshot().snapshotId, findingIds, action: 'fix' })
+
+    const { task } = await invoke(tools, 'vue-doctor:wait-for-review-task', { token, timeoutMs: 0 })
+    expect(task.findingIds).toEqual(findingIds)
+    expect(task.findings.length).toBeLessThan(findingIds.length)
+    expect(task.findingsTruncated).toBe(true)
+
+    const request = { token, taskId, findingId }
+    const tool = 'vue-doctor:get-review-finding'
+    expect(await invoke(tools, tool, { ...request, evidenceLimit: 21 })).toMatchObject({
+      ok: false, error: { code: 'invalid-request' }
+    })
+    const first = await invoke(tools, tool, request)
+    expect(first.finding).toMatchObject({
+      evidence: evidence.slice(0, 20), evidenceLimit: 20, evidenceReturned: 20, evidenceTotal: 21, evidenceTruncated: true
+    })
+    const last = await invoke(tools, tool, { ...request, evidenceOffset: first.finding.evidenceReturned, evidenceLimit: 20 })
+    expect(last.finding).toMatchObject({ evidence: evidence.slice(20), evidenceReturned: 1, evidenceTruncated: false })
   })
 
   test('coalesces rescans, reports content changes beyond stable IDs, and preserves the last diff on failure', async () => {

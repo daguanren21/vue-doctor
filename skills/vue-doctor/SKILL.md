@@ -11,7 +11,7 @@ Diagnoses Vue projects from installed package evidence and source usage. Emits a
 
 ## Choose the available evidence channel
 
-When Vue Doctor MCP tools are connected, follow [references/mcp.md](references/mcp.md). Select the intended project, read help and overview, then query the completed snapshot. Avoid starting a second CLI analysis for the same triage.
+When Vue Doctor MCP tools are connected or the user gives you an Inspector pairing code, follow [references/mcp.md](references/mcp.md). Select the intended project, read help and overview, then query the completed snapshot. Avoid starting a second CLI analysis for the same triage.
 
 When MCP is unavailable, use the CLI/report workflow below. A JSON report is also useful when the user needs a complete saved artifact.
 

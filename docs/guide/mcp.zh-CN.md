@@ -50,6 +50,17 @@ CLI Inspector 或 Vite 宿主已运行时，使用 Devframe connector：
 
 MCP 工具负责诊断，不应用源码编辑、不打开编辑器，也不把完整报告塞进 Agent 上下文。Agent 使用自己的文件工具完成已授权修改，再显式重扫。返回结果比较前后快照中的诊断和覆盖情况；并发重扫共用分析，失败保留上一次完成的快照。最近一次成功比较在重新连接后仍可查询。需要完整、可保存的产物时，使用 CLI JSON 报告。
 
+## 在当前会话审阅 Inspector 诊断
+
+让当前 Agent 会话通过 Devframe 连接到正在运行的 Inspector。在 Inspector 点击**配对 Agent**，把配对码发给当前会话。Codex、Claude Code、Qoder CLI、OMP 和 OpenCode 共用这套 MCP 交接方式。
+
+1. 用配对码和 Agent 类型调用 `vue-doctor_bind-review-session`。将返回的令牌保留在当前会话。
+2. 用令牌调用 `vue-doctor_wait-for-review-task`。如果会话正在等待，提交后会立即收到任务。Inspector 运行期间，未领取的任务会继续排队。领取响应丢失时，用同一个令牌再次调用即可取回正在处理的任务。
+3. 用令牌、任务 ID 和诊断 ID 调用 `vue-doctor_get-review-finding`。即使 Inspector 已经复扫，该工具仍会返回提交任务时保存的证据。对于**修复**，只修改选中的诊断。对于**标记为非问题**，查看证据并在结果中写明判断依据。修改规则或抑制配置需要另行授权。
+4. 用任务 ID、令牌和结果调用 `vue-doctor_complete-review-task`。Doctor 会复扫修复任务，Inspector 随任务和报告变化更新。
+
+配对和队列属于当前 Inspector 进程。重启后需要重新配对。独立的 `vue-doctor mcp` 使用单独的报告会话，审阅任务需要连接到正在运行的 Inspector。
+
 ## 安装 Agent Skill
 
 在消费项目中安装 `@daguanren21/vue-doctor` 后，把其内置 skill 安装到本地 coding agents：
@@ -57,8 +68,12 @@ MCP 工具负责诊断，不应用源码编辑、不打开编辑器，也不把�
 ```bash
 pnpm exec vue-doctor install
 pnpm exec vue-doctor install --agent claude-code --agent cursor
+pnpm exec vue-doctor install --agent qoder
+pnpm exec vue-doctor install --agent pi
 pnpm exec vue-doctor install --all-agents
 pnpm exec vue-doctor install agents
 ```
+
+Qoder CLI 使用 `--agent qoder`。OMP 在项目根目录运行 `--agent pi`，将 skill 写入 `.agents/skills`。启用项目 Agents provider 后，OMP 会读取该目录。参见 [OMP 的 skill 来源](https://github.com/can1357/oh-my-pi/blob/main/docs/skills.md#source-toggles-and-filtering)。
 
 命令会把内置 `vue-doctor` skill 复制到各 agent 的 skills 目录，方便改完代码后按统一流程排查 Vue Doctor 诊断。

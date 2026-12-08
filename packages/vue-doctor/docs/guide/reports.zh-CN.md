@@ -57,7 +57,7 @@ vue-doctor --json-out .vue-doctor/report.json
 
 可选的 `ruleCatalogs` 保存本次运行发现的规则元数据，包括零诊断的项目 ESLint 规则，不包含可执行插件或规则函数。`rulePacks` 继续只记录显式启用的外部规则包及其执行情况。
 
-报告新增 `diagnostics[].domain`、`tags`、`rulePack` 和 `domainCoverage`。问题领域包括组件库契约、CSS/样式、交互行为、Vue 语法/API、Vite 和规范建议；未声明领域的规则归入“未分类”。每条诊断只有一个主要领域，跨领域标签不会重复增加计数。Inspector 按领域分组，可搜索标签，也可从规则页点击标签查看相关诊断。
+报告新增 `diagnostics[].domain`、`tags`、`rulePack` 和 `domainCoverage`。问题领域包括组件库契约、CSS/样式、交互行为、Vue 语法与 API、TypeScript、Vite 和规范建议；未声明领域的规则归入“未分类”。每条诊断只有一个主要领域，跨领域标签不会重复增加计数。Inspector 按领域分组，可搜索标签，也可从规则页点击标签查看相关诊断。
 
 领域覆盖分别记录 `not-covered`、`not-reported`、`partial` 和 `complete`；规则数量表示已注册的规则定义。尚未接入 Vite 规则包时，Vite 明确显示“未覆盖”，检测到安装版本不等于完成 Vite 检查。顶层 `checks` 统一记录内置与外部规则的执行状态，包括禁用、不适用、证据不足和部分执行。未知 Vue 版本和源码块解析失败有明确原因；人工、运行时及规范待定项仍属待验收。`rulePacks` 继续只描述显式启用的外部规则包。配置中的未知规则 code 会作为配置错误停止运行，包括配置为 `off` 的未知 code。
 

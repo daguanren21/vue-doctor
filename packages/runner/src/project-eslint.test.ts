@@ -47,6 +47,27 @@ export default [
   expect(catalogs.find(catalog => catalog.name === 'eslint')?.rules.some(rule => rule.code === 'eslint/custom/marker')).toBe(true)
 })
 
+test('classifies known ESLint plugins by package metadata rather than the configured alias', async () => {
+  const root = await project(`
+const check = { create(context) { return { Program(node) { context.report({ node, message: 'marker' }) } } } }
+export default [{
+  plugins: {
+    typed: { meta: { name: '@typescript-eslint/eslint-plugin' }, rules: { marker: check } },
+    template: { meta: { name: 'eslint-plugin-vue' }, rules: { marker: check } },
+    ts: { rules: { marker: check } }
+  },
+  rules: { 'typed/marker': 'warn', 'template/marker': 'warn', 'ts/marker': 'warn' }
+}]
+`)
+  await writeFile(join(root, 'sample.js'), 'const answer = 42')
+  const report = await runDoctor({ root, config: { gitAttribution: false } })
+  expect(report.diagnostics).toEqual(expect.arrayContaining([
+    expect.objectContaining({ code: 'eslint/typed/marker', domain: 'typescript', rulePack: 'eslint' }),
+    expect.objectContaining({ code: 'eslint/template/marker', domain: 'vue', rulePack: 'eslint' }),
+    expect.objectContaining({ code: 'eslint/ts/marker', domain: 'conventions', rulePack: 'eslint' })
+  ]))
+})
+
 test('builtin and off modes do not evaluate project config', async () => {
   const root = await project(`throw new Error('must not load')`)
   await writeFile(join(root, 'sample.js'), 'debugger')

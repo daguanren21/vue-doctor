@@ -33,7 +33,12 @@ describe('Vue Doctor Devframe', () => {
       'exportReport',
       'run',
       'getSnippet',
-      'openEditor'
+      'openEditor',
+      'getReviewState',
+      'prepareReviewSession',
+      'cancelReviewPairing',
+      'submitReview',
+      'cancelReview'
     ])
     expect(operations.every(operation => operation.jsonSerializable === true)).toBe(true)
   })
@@ -64,6 +69,7 @@ describe('Vue Doctor Devframe', () => {
         return {
           rpc: {
             register(operation: RpcFunctionDefinitionAnyWithContext<DevframeNodeContext>) {
+              if (registered.length === 0) expect(updates.at(-1) ?? initialState).toEqual(store.getSharedState())
               registered.push(operation)
             },
             async sharedState(key: string, options: { initialValue: unknown }) {
@@ -82,28 +88,31 @@ describe('Vue Doctor Devframe', () => {
       }
     } as unknown as DevframeNodeContext
 
-    await definition.setup(context)
+    const mounting = definition.setup(context)
+    store.prepareReviewSession()
+    await mounting
     expect(sharedKey).toBe(VUE_DOCTOR_SHARED_STATE_KEY)
     expect(initialState).toEqual({
       namespace: 'vue-doctor',
       protocolVersion: 1,
       revision: 1,
+      reviewRevision: 0,
       snapshotId: store.getSnapshot().snapshotId,
       status: 'idle'
     })
     expect(initialState).not.toHaveProperty('diagnostics')
-    expect(registered).toHaveLength(11)
-    expect(agentTools).toHaveLength(11)
+    expect(registered).toHaveLength(16)
+    expect(agentTools).toHaveLength(15)
     expect(agentResources).toHaveLength(2)
 
     await store.run()
-    expect(updates).toHaveLength(2)
+    expect(updates).toHaveLength(3)
     expect(updates.at(-1)).toMatchObject({ status: 'idle', revision: 3, snapshotId: store.getSnapshot().snapshotId })
 
     expect(disposeVueDoctorDevframeMount(definition, context)).toBe(true)
     expect(disposeVueDoctorDevframeMount(definition, context)).toBe(false)
     await store.run()
-    expect(updates).toHaveLength(2)
+    expect(updates).toHaveLength(3)
 
     store.close()
     await expect(store.run()).rejects.toMatchObject({ code: 'closed' })

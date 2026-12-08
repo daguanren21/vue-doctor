@@ -4,8 +4,10 @@ import {
   VUE_DOCTOR_DEVFRAME_ID,
   VUE_DOCTOR_RPC_METHODS,
   VUE_DOCTOR_SHARED_STATE_KEY,
+  type InspectorReviewTaskSummary,
   type ExportReportRequest,
   type ExportReportResult,
+  type CancelInspectorReviewRequest,
   type GetAuditRequest,
   type GetFindingRequest,
   type GetSnippetRequest,
@@ -15,6 +17,11 @@ import {
   type InspectorFindingDetail,
   type InspectorFindingSummary,
   type InspectorPage,
+  type InspectorReviewPairing,
+  type PrepareInspectorReviewSessionRequest,
+  type CancelInspectorReviewPairingRequest,
+  type InspectorReviewRequest,
+  type InspectorReviewState,
   type InspectorRuleItem,
   type InspectorSharedState,
   type InspectorSnapshot,
@@ -48,6 +55,11 @@ export interface InspectorTransport {
   getSnippet(request: GetSnippetRequest): Promise<InspectorSnippet>
   openEditor(request: OpenEditorRequest): Promise<InspectorActionResult>
   exportReport(request: ExportReportRequest): Promise<ExportReportResult>
+  getReviewState(): Promise<InspectorReviewState>
+  prepareReviewSession(request?: PrepareInspectorReviewSessionRequest): Promise<InspectorReviewPairing>
+  cancelReviewPairing(request: CancelInspectorReviewPairingRequest): Promise<void>
+  submitReview(request: InspectorReviewRequest): Promise<InspectorReviewTaskSummary>
+  cancelReview(request: CancelInspectorReviewRequest): Promise<InspectorReviewTaskSummary>
   subscribeConnection(listener: InspectorConnectionListener): () => void
   subscribe(listener: InspectorStateListener, onError?: InspectorStateErrorListener): Promise<() => void>
   close(): void
@@ -93,6 +105,11 @@ export async function createDevframeTransport(options: { baseURL?: string } = {}
     getSnippet: request => call(VUE_DOCTOR_RPC_METHODS.getSnippet, request),
     openEditor: request => call(VUE_DOCTOR_RPC_METHODS.openEditor, request),
     exportReport: request => call(VUE_DOCTOR_RPC_METHODS.exportReport, request),
+    getReviewState: () => call(VUE_DOCTOR_RPC_METHODS.getReviewState, {}),
+    prepareReviewSession: request => call(VUE_DOCTOR_RPC_METHODS.prepareReviewSession, request ?? {}),
+    cancelReviewPairing: request => call(VUE_DOCTOR_RPC_METHODS.cancelReviewPairing, request),
+    submitReview: request => call(VUE_DOCTOR_RPC_METHODS.submitReview, request),
+    cancelReview: request => call(VUE_DOCTOR_RPC_METHODS.cancelReview, request),
     subscribeConnection(listener) {
       const stopStatus = client.events.on(DEVFRAME_EVENTS.client.connectionStatus, status => {
         listener({ status, ...(client.connectionError ? { error: client.connectionError } : {}) })
