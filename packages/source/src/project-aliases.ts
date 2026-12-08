@@ -2,8 +2,7 @@ import { createRequire } from 'node:module'
 import type * as TypeScript from 'typescript'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 
-// TypeScript is CommonJS; require avoids a redundant ESM syntax-detection pass.
-const ts: typeof TypeScript = createRequire(import.meta.url)('typescript')
+const require = createRequire(import.meta.url)
 
 export interface ProjectAlias {
   pattern: string
@@ -28,6 +27,7 @@ export async function readProjectAliases(
     try {
       const text = source ?? await readConfig(file)
       if (text === undefined) throw new Error(`Alias configuration ${file} is unavailable or outside the consuming package.`)
+      const ts: typeof TypeScript = require('typescript')
       const parsed = ts.parseConfigFileTextToJson(file, text)
       if (parsed.error) throw new Error(`Alias configuration ${file} is not valid JSONC.`)
       const config = parsed.config as Record<string, unknown>

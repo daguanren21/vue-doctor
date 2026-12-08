@@ -128,6 +128,77 @@ describe('independent Vue SFC block analysis', () => {
     expect(references()).toEqual(expected)
   })
 
+  test('keeps generic calls distinct from comparisons and preserves their template tokens and references', () => {
+    const call = 'format<Entry>(/* label */ item)'
+    const source = `<template>\n  <Widget :value="${call}">{{ Math.max(Date.now(), total) }}</Widget>\n</template>`
+    const parsed = parseVueSource(source, 'Fixture.vue')
+    expect(parsed.document.errors).toEqual([])
+    const template = (parsed.templateAst as AST.ESLintProgram).templateBody!
+    const widget = template.children.find((node): node is AST.VElement => node.type === 'VElement')!
+    const binding = widget.startTag.attributes[0].value as AST.VExpressionContainer
+    const at = source.indexOf(call)
+    const typeOffset = source.indexOf('Entry')
+    expect(binding.expression).toMatchObject({
+      type: 'CallExpression',
+      range: [at, at + call.length],
+      typeArguments: { params: [{ type: 'TSTypeReference', typeName: {
+        name: 'Entry', range: [typeOffset, typeOffset + 5],
+        loc: { start: { line: 2, column: typeOffset - source.indexOf('\n') - 1 } }
+      } }] }
+    })
+    expect(binding.references.map(ref => [ref.id.name, ref.isTypeReference, ref.isValueReference]).sort()).toEqual([
+      ['Entry', true, false], ['format', false, true], ['item', false, true]
+    ])
+    expect(template.tokens.filter(token => token.range[0] >= at && token.range[1] <= at + call.length)
+      .map(token => [token.type, token.value, source.slice(...token.range)])).toEqual([
+      ['Identifier', 'format', 'format'], ['Punctuator', '<', '<'], ['Identifier', 'Entry', 'Entry'],
+      ['Punctuator', '>', '>'], ['Punctuator', '(', '('], ['Identifier', 'item', 'item'], ['Punctuator', ')', ')']
+    ])
+    expect(template.comments.map(comment => [comment.type, source.slice(...comment.range)]))
+      .toEqual([['Block', '/* label */']])
+    const interpolation = widget.children[0] as AST.VExpressionContainer
+    expect(interpolation.references.map(ref => [ref.id.name, ref.isTypeReference, ref.isValueReference]))
+      .toEqual([['total', false, true]])
+  })
+
+  test('keeps raw fragment tokens, regex metadata and template-element ranges for JS and JSX', () => {
+    const expression = "[`x${item}y`, /a+/gi, 'one', 0x1fn, obj.static, class { static #id = true }, null, <Badge tip='Hi' n={it.count} />]"
+    const source = `<template lang="vue">\n  <Widget :value="${expression}" />\n</template>`
+    const parsed = parseVueSource(source, 'Tokens.vue')
+    expect(parsed.document.errors).toEqual([])
+    const template = (parsed.templateAst as AST.ESLintProgram).templateBody!
+    const fragment = parsed.templateSource!
+    const start = fragment.indexOf(expression)
+    const tokens = template.tokens.filter(token => token.range[0] >= start && token.range[1] <= start + expression.length)
+    expect(tokens.filter(token => token.type !== 'Punctuator').map(token => [token.type, token.value])).toEqual([
+      ['Template', '`x${'], ['Identifier', 'item'], ['Template', '}y`'], ['RegularExpression', '/a+/gi'],
+      ['String', "'one'"], ['Numeric', '0x1fn'], ['Identifier', 'obj'], ['Identifier', 'static'], ['Keyword', 'class'],
+      ['Keyword', 'static'], ['PrivateIdentifier', 'id'], ['Boolean', 'true'], ['Null', 'null'],
+      ['JSXIdentifier', 'Badge'], ['JSXIdentifier', 'tip'], ['JSXText', "'Hi'"], ['JSXIdentifier', 'n'],
+      ['JSXIdentifier', 'it'], ['JSXIdentifier', 'count']
+    ])
+    expect(tokens.find(token => token.type === 'RegularExpression')).toMatchObject({ regex: { pattern: 'a+', flags: 'gi' } })
+    for (const token of tokens) {
+      const raw = token.type === 'PrivateIdentifier' ? `#${token.value}` : token.value
+      expect(fragment.slice(...token.range)).toBe(raw)
+      expect(source.split('\n')[1].slice(token.loc.start.column, token.loc.end.column)).toBe(raw)
+    }
+    const widget = template.children.find((node): node is AST.VElement => node.type === 'VElement')!
+    const binding = widget.startTag.attributes[0].value as AST.VExpressionContainer
+    const quasis = (binding.expression as AST.ESLintArrayExpression).elements[0] as AST.ESLintTemplateLiteral
+    expect(quasis.quasis.map(quasi => fragment.slice(...quasi.range))).toEqual(['`x${', '}y`'])
+  })
+
+  test('points a malformed generic argument at its original SFC column', () => {
+    // lang="vue" lets the template parser, not compiler-sfc's descriptor pass, diagnose the expression.
+    const source = '<script setup>const ok = true</script>\r\n<template lang="vue">\r\n  <Widget :value="format<Entry>(item,,)" />\r\n</template>'
+    const parsed = parseVueSource(source, 'Fixture.vue')
+    expect(parsed.blocks.find(block => block.kind === 'template')?.status).toBe('failed')
+    expect(parsed.document.errors).toEqual([{
+      message: expect.any(String), line: 3, column: source.split('\r\n')[2].indexOf(',,') + 2
+    }])
+  })
+
   test('parses a Vue 2 style plain script and template', async () => {
     const root = await projectWithFile(
       '<template><FixtureButton /></template>\n<script>export default { name: "FixtureView" }</script>\n'

@@ -102,6 +102,8 @@ pnpm exec vue-doctor rules explain team/no-debugger --config ./doctor.config.ts
 
 `oxcRule` 使用 Oxc 的 ESTree/TS-ESTree 节点。visitor 的 key 为 `VariableDeclaration` 等节点名，也支持 `VariableDeclaration:exit`；更细的匹配条件写在回调中。该适配器不支持任意 ESLint selector 字符串。支持 JS、TS、JSX、TSX 和 Vue 内联脚本块。`context.text(node)` 读取原始块文本，`context.location(node)` 将 UTF-16 偏移映射为完整文件的一基行列。AST 修改只作用于当前规则，不修改项目源码，也不传播到其他规则。
 
+只需要语法树时优先使用 Oxc。Vue Doctor 也用它提取独立模块的导入和应用初始化信息。Vue 模板表达式除了 AST，还需要 token 和注释，以便 `vue-eslint-parser` 将位置映射回原始 SFC。在 [Oxc 的 JavaScript API 提供 token 流](https://github.com/oxc-project/oxc/issues/30996)之前，Doctor 在此处使用 Babel 8。模板语法错误仍记为解析失败，不换另一套语法重试。
+
 需要 Babel 语法插件或原生 Babel visitor 时，使用 `babelRule`。回调收到 `NodePath`，可通过 `path.scope.getBinding(name)` 查询词法绑定；需要作用域时声明 `requires: { scope: true }`，额外语法通过 `parserOptions.plugins` 启用。Babel 与 Oxc 的节点结构不同。Vue 的每个内联脚本块拥有独立的遍历和词法作用域。Babel 后端要求 Node `^22.18.0 || >=24.11.0`，仅在选用时加载；Oxc 规则保留 Vue Doctor 现有的 Node 支持范围。
 
 `requires` 支持声明 `syntax`、`scope`、`types` 能力。Oxc 提供语法分析，Babel 提供语法与词法作用域分析；两个适配器都不提供 TypeScript 项目类型检查器，请求 `types` 会记录必需能力缺失。已有模板规则和类型规则继续使用各自的专用引擎。解析器需要显式选择，语法错误不会触发自动切换。源码缺失、外部脚本块、不支持的语言、解析失败或规则回调异常都会产生必需跳过记录，并影响覆盖率。

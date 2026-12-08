@@ -1,6 +1,5 @@
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import tsParser from '@typescript-eslint/parser'
 import { collectScriptBindingFacts, resolveLexicalBinding, type LexicalBindingFact } from './bindings.js'
 import { discoverSourceFiles } from './files.js'
 import { collectDirectImportOrigins } from './origins.js'
@@ -8,6 +7,7 @@ import { collectGlobalPlugins } from './plugins.js'
 import { parseVueSource } from './sfc.js'
 import { resolveStaticValue } from './static-value.js'
 import { collectOptionsConstants, collectSetupBindings, resolveStaticKnowledge, walkReferences } from './static-knowledge.js'
+import { getTypeScriptParser } from './typescript-parser.js'
 import type {
   AnalyzedSourceFile,
   AnalyzeSourceTextOptions,
@@ -410,7 +410,7 @@ function classifyButtonContent(button: TemplateNode): NonNullable<VueComponentUs
 }
 
 function parseScript(source: string, file: string): ScriptProgramNode {
-  return tsParser.parse(source, {
+  return getTypeScriptParser().parse(source, {
     sourceType: 'module',
     ecmaVersion: 'latest',
     filePath: file
