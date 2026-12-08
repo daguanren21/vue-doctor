@@ -45,7 +45,6 @@ bench
 
 try {
   await bench.run()
-  const coldDurations = await Promise.all(roots.map(runColdDoctor))
   const metrics = {
     fileCount,
     warmMedianMs: {
@@ -53,8 +52,9 @@ try {
       vue3: bench.tasks[1]?.result?.latency?.p50
     },
     coldMs: {
-      vue27: coldDurations[0],
-      vue3: coldDurations[1]
+      // Each budget measures one fresh Doctor process, not two competing scans.
+      vue27: await runColdDoctor(roots[0]),
+      vue3: await runColdDoctor(roots[1])
     }
   }
   console.log(bench.name)
@@ -79,7 +79,11 @@ async function runColdDoctor(root) {
     encoding: 'utf8',
     env: { ...process.env, VUE_DOCTOR_DISABLE_CACHE: '1' }
   })
-  return JSON.parse(stdout.trim()).durationMs
+  const { durationMs, scannedFiles } = JSON.parse(stdout)
+  if (scannedFiles !== fileCount) {
+    throw new Error(`Cold Doctor Run scanned ${scannedFiles} files; expected ${fileCount}.`)
+  }
+  return durationMs
 }
 
 function assertWithinPerformanceBudget(metrics, limits) {
