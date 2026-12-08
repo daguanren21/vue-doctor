@@ -536,11 +536,26 @@ describe('@daguanren21/vue-doctor-rules', () => {
     )
     const packContext = context([document('entry.js', 'const value = 1')])
     packContext.inventory.vue = {
-      dependencyName: 'vue', canonicalName: 'vue', declaredVersion: '3.5.0', importRoots: [], source: 'declared'
+      dependencyName: 'vue', canonicalName: 'vue', installedVersion: '3.5.0', importRoots: [], source: 'installed'
     }
     const result = await pack.run(packContext)
     expect(invoked).toBe(false)
     expect(check(result, 'applicability/sample').status).toBe('not-applicable')
+  })
+
+  it.each([
+    { requires: { vueVersion: 'known' as const } },
+    { applicability: { vue: { only: 3 as const } } }
+  ])('keeps version-gated script checks unavailable for an unparseable runtime: %j', async meta => {
+    const pack = singleRule('version-evidence', oxcRule({ create: () => ({}) }), meta)
+    const doc = document('entry.js', 'const n = 1')
+    const ctx = context([doc])
+    ctx.inventory.vue = {
+      dependencyName: 'vue', canonicalName: 'vue', source: 'installed', installedVersion: 'local-build', importRoots: ['vue']
+    }
+    const result = await pack.run(ctx)
+    expect(check(result, 'version-evidence/sample').status).toBe('unavailable')
+    expect(result.skippedChecks).toContainEqual(expect.objectContaining({ file: doc.file, required: true, reason: 'missing-capability' }))
   })
 
   it('resolves Vue applicability per owned document without falling back from an unknown owner', async () => {
@@ -557,7 +572,7 @@ describe('@daguanren21/vue-doctor-rules', () => {
     const childFile = document('packages/child/entry.js', 'const childValue = 1')
     const mixed = context([rootFile, childFile])
     mixed.inventory.vue = {
-      dependencyName: 'vue', canonicalName: 'vue', declaredVersion: '2.7.16', importRoots: [], source: 'declared'
+      dependencyName: 'vue', canonicalName: 'vue', installedVersion: '2.7.16', importRoots: [], source: 'installed'
     }
     mixed.projectContext = {
       root,
@@ -571,7 +586,7 @@ describe('@daguanren21/vue-doctor-rules', () => {
           root: `${root}/packages/child`,
           packages: {},
           vue: {
-            dependencyName: 'vue', canonicalName: 'vue', declaredVersion: '3.5.0', importRoots: [], source: 'declared'
+            dependencyName: 'vue', canonicalName: 'vue', installedVersion: '3.5.0', importRoots: [], source: 'installed'
           }
         }
       }]
@@ -581,8 +596,10 @@ describe('@daguanren21/vue-doctor-rules', () => {
     expect(check(mixedResult, 'workspace-applicability/sample')).toMatchObject({ status: 'checked', files: 1 })
 
     visited.length = 0
-    mixed.inventory.vue.declaredVersion = '3.5.0'
-    mixed.projectContext.packages[0]!.inventory.vue = undefined
+    mixed.inventory.vue.installedVersion = '3.5.0'
+    mixed.projectContext.packages[0]!.inventory.vue = {
+      dependencyName: 'vue', canonicalName: 'vue', declaredVersion: '^2.7 || ^3.4', importRoots: [], source: 'declared'
+    }
     const unknownOwner = await pack.run(mixed)
     expect(visited).toEqual([rootFile.file])
     expect(check(unknownOwner, 'workspace-applicability/sample')).toMatchObject({ status: 'partial', files: 1 })

@@ -2,6 +2,7 @@ import {
   isDoctorRuleApplicable,
   isDoctorRuleEnabled,
   resolveDoctorRuleSeverity,
+  resolveVueVersion,
   type DoctorRuleCheck,
   type DoctorRuleDefinition,
   type DoctorRulePackContext,
@@ -305,25 +306,19 @@ async function runRule(
   }
 
   const state: RuleState = { successfulBlocks: 0, successfulFiles: new Set(), failures: [] }
+  const needsVue = hasVueRequirement(definition)
   for (const document of packContext.documents) {
-    const vueVersion = vueVersionForDocument(packContext, document.file)
-    if (!isDoctorRuleApplicable(definition, { vueVersion, assumeLatestVueVersion: false })) {
-      if (vueVersion === undefined && hasVueRequirement(definition)) {
+    if (needsVue) {
+      const vueVersion = vueVersionForDocument(packContext, document.file)
+      if (!resolveVueVersion(vueVersion)) {
         state.failures.push({
           document,
           message: 'Vue version evidence is unavailable; rule applicability could not be determined.',
           reason: 'missing-capability'
         })
+        continue
       }
-      continue
-    }
-    if (definition.requires?.vueVersion === 'known' && vueVersion === undefined) {
-      state.failures.push({
-        document,
-        message: 'An installed or declared Vue version is required by this rule but is unavailable.',
-        reason: 'missing-capability'
-      })
-      continue
+      if (!isDoctorRuleApplicable(definition, { vueVersion, assumeLatestVueVersion: false })) continue
     }
     const { blocks, failures } = scriptBlocks(document, definition)
     state.failures.push(...failures)
@@ -886,10 +881,7 @@ function vueVersionForDocument(context: DoctorRulePackContext, file: string): st
       return absoluteTarget === absoluteFile
     }))
     .sort((left, right) => right.root.length - left.root.length)[0]
-  if (owner) {
-    return owner.inventory.vue?.installedVersion ?? owner.inventory.vue?.declaredVersion
-  }
-  return context.inventory.vue?.installedVersion ?? context.inventory.vue?.declaredVersion
+  return (owner ? owner.inventory : context.inventory).vue?.installedVersion
 }
 
 function addSkip(

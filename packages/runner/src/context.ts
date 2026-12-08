@@ -93,7 +93,7 @@ export async function buildProjectContext(options: BuildProjectContextOptions): 
   const vueVersions: Record<string, string | undefined> = {}
 
   for (const group of groups) {
-    const vueVersion = group.inventory.vue?.installedVersion ?? group.inventory.vue?.declaredVersion
+    const vueVersion = group.inventory.vue?.installedVersion
     for (const target of group.targets) vueVersions[target] = vueVersion
     const candidates = await discoverEntryCandidates(group.root, issues, group.targets)
     const graph = await readEntryGraph(group, candidates, issues)

@@ -34,5 +34,5 @@ export function isFrameworkComponentUsage(
 
 function isVue3(identity: PackageResolution | undefined): identity is PackageResolution {
   return identity?.canonicalName === 'vue'
-    && resolveVueVersion(identity.installedVersion ?? identity.declaredVersion)?.major === 3
+    && resolveVueVersion(identity.installedVersion)?.major === 3
 }

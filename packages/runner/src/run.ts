@@ -94,7 +94,7 @@ export async function runDoctorGeneration(
     })
   ))
   const resolved = resolveDoctorRunOptions(options, config)
-  const vueVersion = inventory.vue?.installedVersion ?? inventory.vue?.declaredVersion
+  const vueVersion = inventory.vue?.installedVersion
   let targetFiles = freezeTargetFiles(await measurePhase(
     generationContext,
     'targetDiscovery',
