@@ -173,8 +173,9 @@ export function contextualizeSourceUsage(
 
 async function groupTargetsByPackage(root: string, targets: readonly string[]): Promise<Map<string, string[]>> {
   const groups = new Map<string, string[]>()
+  const packageRoots = new Map<string, string>()
   for (const target of targets) {
-    const packageRoot = await findConsumingPackageRoot(root, target)
+    const packageRoot = await findConsumingPackageRoot(root, dirname(target), packageRoots)
     const existing = groups.get(packageRoot)
     if (existing) existing.push(target)
     else groups.set(packageRoot, [target])
@@ -182,14 +183,17 @@ async function groupTargetsByPackage(root: string, targets: readonly string[]): 
   return groups
 }
 
-async function findConsumingPackageRoot(root: string, file: string): Promise<string> {
-  let current = dirname(file)
-  while (isInside(root, current)) {
-    if (await exists(join(current, 'package.json'))) return current
-    if (current === root) break
-    current = dirname(current)
-  }
-  return root
+async function findConsumingPackageRoot(root: string, directory: string, packageRoots: Map<string, string>): Promise<string> {
+  if (directory === root) return root
+  const cached = packageRoots.get(directory)
+  if (cached !== undefined) return cached
+  if (!isInside(root, directory)) return root
+
+  const owner = await exists(join(directory, 'package.json'))
+    ? directory
+    : await findConsumingPackageRoot(root, dirname(directory), packageRoots)
+  packageRoots.set(directory, owner)
+  return owner
 }
 
 async function discoverEntryCandidates(

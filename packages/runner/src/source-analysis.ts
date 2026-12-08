@@ -116,12 +116,14 @@ export async function scanDoctorSource(options: {
       key: string
       task: DoctorSourceTask
     }> = []
-    await pMap(files, async (file, index) => {
+    // Probe all resident facts before a disk hit can evict a later target in this scan.
+    const diskLookups: Array<{ index: number; key: string; vueVersion: string | undefined }> = []
+    for (const [index, file] of files.entries()) {
       const failure = readFailures.get(file)
       const fact = facts.get(file)
       if (failure || !fact) {
         analyses[index] = failedFileAnalysis(file, failure ?? 'Source file could not be read.')
-        return
+        continue
       }
       const vueVersion = versionForFile(options, file)
       const key = createVueDoctorCacheKey([
@@ -135,13 +137,18 @@ export async function scanDoctorSource(options: {
       if (inMemory) {
         cacheHits += 1
         analyses[index] = inMemory
-        return
+        continue
       }
+      diskLookups.push({ index, key, vueVersion })
+    }
+
+    await pMap(diskLookups, async ({ index, key, vueVersion }) => {
+      const file = files[index]!
       const onDisk = await readSourceCache(key, file, options.cacheDirectory)
       if (onDisk) {
         cacheHits += 1
         workspace.setFact(key, file, onDisk)
-        analyses[index] = structuredClone(onDisk)
+        analyses[index] = onDisk
         return
       }
       cacheMisses += 1
@@ -150,7 +157,7 @@ export async function scanDoctorSource(options: {
         key,
         task: {
           file,
-          source: fact.source,
+          source: facts.get(file)!.source,
           ...(vueVersion ? { vueVersion } : {}),
           ...(options.analysisProfiles?.length
             ? { analysisProfiles: normalizeProfiles(options.analysisProfiles) }
