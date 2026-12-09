@@ -1,171 +1,123 @@
 # Configuration and CI
 
-[Quick start](../../README.md) · [Guide](./README.md) · [简体中文](./configuration.zh-CN.md)
+[Quick start](./quickstart.md) · [Guide](./README.md) · [简体中文](./configuration.zh-CN.md)
 
-## Project configuration
+Set a rule's severity to change how a finding is reported. Set a CI threshold separately to decide whether the command should fail.
 
-Optional project config (first match wins):
+## Set rule severities and CI gates
 
-1. `doctor.config.ts`, `.mts`, `.js`, `.mjs`, `.cjs`, `.json`, in that order.
-2. `vue-doctor.config.*`, in the same extension order.
-3. `package.json#vueDoctor`, or `package.json#vue-doctor` when `vueDoctor` is absent.
-
-An explicit CLI `--config` path takes precedence over discovery.
-
-Executable configuration modules and their local imports load synchronously so each actual run can reload local dependency changes. Top-level `await` is unsupported; put asynchronous analysis in a rule pack’s `run()` method.
+Save `doctor.config.json` at the project root:
 
 ```json
 {
   "scope": "src",
   "rules": {
-    "vue-prefer-use-template-ref": "info",
-    "component-prop-type-mismatch": "error"
+    "component-prop-type-mismatch": "error",
+    "vue-prefer-use-template-ref": "info"
   },
   "failOn": "error",
   "failOnIncompleteCoverage": true
 }
 ```
 
+Run `pnpm exec vue-doctor`. With this config, a prop type mismatch fails the run; a template-ref hint alone does not. Incomplete coverage fails even if there are no findings.
+
+| Setting | What it changes |
+| --- | --- |
+| `rules[code]` | `error`, `warning` or `info` enables a registered rule at that severity; `off` disables it. Unknown codes are configuration errors, even when set to `off`. Find codes in the [rule catalog](./rules.md). |
+| `failOn` / `--fail-on` | Fail on active findings at or above `info`, `warning` or `error`. Default: `never`. |
+| `failOnIncompleteCoverage` / `--fail-on-incomplete-coverage` | Fail on `partial` or `blocked` coverage. Off by default. See [how to read coverage](./reports.md). |
+
+Without either gate, a successful scan can exit `0` with findings or incomplete coverage. Configuration and operational errors still fail. To override the threshold for one run:
+
+```bash
+pnpm exec vue-doctor --fail-on warning --fail-on-incomplete-coverage
+```
+
+### Project configuration
+
+`--config ./path/to/config.json` selects the Doctor config directly. Otherwise, the first match at the project root wins:
+
+1. `doctor.config.*`, in extension order `.ts`, `.mts`, `.js`, `.mjs`, `.cjs`, `.json`.
+2. `vue-doctor.config.*`, in the same order.
+3. `package.json` field `vueDoctor`, or `vue-doctor` if `vueDoctor` is absent.
+
+For code-based config, export `defineDoctorConfig(...)` from a trusted module. Config and its local imports load synchronously on each run: no top-level `await`. Put async analysis in a [rule pack's `run()`](./custom-rules.md). `pnpm exec vue-doctor --version` (or `-v`) prints the installed version without loading config.
+
+## Run on pull requests
+
+Add `@daguanren21/vue-doctor` as a dev dependency. Commit the project's `package.json` and lockfile so the runner installs the same CLI, then generate and commit the workflow:
+
+```bash
+pnpm exec vue-doctor ci install
+```
+
+`.github/workflows/vue-doctor.yml` uses the project's local executable, not a fresh CLI download. It checks files changed since the PR merge base, and scans all configured targets on pushes to `main` or `master`. By default it fails on errors **or** incomplete coverage. To replace an existing workflow with a warning threshold, run `pnpm exec vue-doctor ci install --fail-on warning --force`.
+
+### Changed-file scans
+
+```bash
+pnpm exec vue-doctor --changed
+pnpm exec vue-doctor --changed --changed-base origin/main...HEAD --scope src
+```
+
+Locally, `--changed` normally selects working-tree changes, including untracked files. Use a fetched base and `...HEAD` to compare committed changes from the merge base. Only files in the consuming project **and** effective scope are targets; `--scope` overrides config `scope`.
+
+A valid empty selection still generates a fresh report for JSON output or Inspector. A missing or unreadable scope is not an empty selection: look in `coverage.source.discoveryIssues`.
+
+## Project ESLint
+
+If the project has an [`eslint.config.*` flat config](https://eslint.org/docs/latest/use/configure/configuration-files), Doctor uses its presets, plugins, parsers, processors, rule options, ignores and per-file overrides. Set `eslint.mode` to choose:
+
+| Mode | When to use it |
+| --- | --- |
+| `auto` (default) | Use project ESLint when a config exists; otherwise use the opt-in built-in core rules. |
+| `project` | Require the consuming project to provide ESLint 9+ and a config. |
+| `builtin` | Use isolated ESLint core rules. Enable each one explicitly, e.g. `"rules": { "eslint/no-debugger": "error" }`. |
+| `off` | Disable the general ESLint integration without disabling Doctor's Vue checks. |
+
+To select a specific flat config, set `"eslint": { "mode": "project", "configFile": "./eslint.config.mjs" }`. `eslint.configFile` accepts an absolute or project-root-relative path in `auto` or `project` mode. It is **not** the CLI `--config` path. Scoped discovery supports ESLint 9's directory lookup and ESLint 10's per-file lookup.
+
+- **Rule IDs:** prepend `eslint/` to the project's ID, preserving aliases: `vue/no-mutating-props` becomes `eslint/vue/no-mutating-props`. Doctor preserves ESLint's per-file severity and location unless you override severity in `rules`. Change options and file matching in ESLint, not Doctor.
+- **Files:** ESLint ignores affect only ESLint. Configured extensionless files and processor-generated virtual files are supported. Even if Doctor cannot parse an SFC, project ESLint can still check its readable source with its own parser.
+- **Failures:** missing ESLint, an invalid config, or a plugin/loader that cannot load stops the run; there is no built-in fallback. Meet the project's Node and TypeScript-config loader requirements. A per-file read, parse or type-analysis failure leaves a coverage gap.
+
+## Connect an installed component library
+
+Doctor checks libraries it sees in component imports or global plugin registrations; it doesn't scan every dependency. Use `ui.libraries` for a package the consuming project can resolve, including a non-top-level dependency. For example, if `@ui` imports components from Element Plus:
+
 ```ts
 import { defineDoctorConfig } from '@daguanren21/vue-doctor'
 
 export default defineDoctorConfig({
   ui: {
-    autoDetect: true,
-    libraries: [
-      'element-plus',
-      { package: '@acme/ui', aliases: ['@ui'] }
-    ]
-  },
-  rules: {
-    'vue-prefer-define-model': 'info'
-  },
-  failOn: 'error'
-})
-```
-
-`ui.libraries` explicitly connects installed UI/component-library packages. `aliases` maps project import roots such as `@ui` back to the package that owns the contracts. With `autoDetect: true`, Vue Doctor analyzes packages observed through direct component imports and global plugin registration; it does not parse every dependency in `node_modules`. Set `autoDetect: false` when only explicitly configured libraries should be analyzed. Configured packages are resolved from the consuming project's `node_modules`, including packages that are not top-level dependencies. Doctor Run reads metadata and declarations by default, including slot names explicitly referenced by metadata descriptions. Set `ui.runtimeContracts: true` when published runtime/SFC source should supplement incomplete slot, prop, and fallthrough contracts.
-
-Runtime-only components require a verified public export, not merely a matching file or component name. Doctor follows static package-local ESM/CommonJS exports and supported webpack entry/source-map links to published source. Missing, stale, escaping or unsupported source-map evidence does not establish a public component. Vue 2 `<template functional>` components are supported without assuming stateful attribute/listener fallthrough or a default model.
-
-With runtime contracts enabled, published SFCs can also supply literal event names from Options API `$emit` calls, verified `setup(props, { emit })` or `setup(props, context)` emitters, template listeners and explicit `emits` declarations. Setup emitter aliases and nested callbacks are followed only when lexical identity is preserved; shadowed, reassigned, escaped or overwritten bindings are not positive evidence. This is positive evidence only: missing names, dynamic emission and incomplete payload signatures remain unknown. Doctor parses source without executing prop defaults or mixin factories; it does not turn an observed event into a closed event list.
-
-Named default exports in published JS, JSX, TS and TSX modules can supply the same interaction evidence, including options wrapped in a verified `defineComponent` import from Vue. Static package-local `extends` and mixins preserve model/event provenance and method overrides. Mutated or escaped option bindings, unknown inheritance and dynamic listener-forwarding targets do not establish support; an overridden inherited method cannot prove an event on the child.
-
-Nested class instances and overwritten watcher/accessor callbacks are not component event evidence. Slot, loop, script-setup and handler-local bindings named `$emit` are not borrowed as component emitters. A `<script setup>` block replaces the normal `setup` callback and any generated `emits` declaration, including in inherited SFCs. Mutations or escapes through option aliases, containers or callbacks invalidate inherited evidence; stable aliases remain supported. Inherited `setup` callbacks are not used as cross-version event proof because Vue 2 and Vue 3 execute them differently.
-
-Event checks distinguish support from payload use. Vue 2 `.native` listeners target the root DOM element and do not require a component event contract; Vue 3 or an unresolved version does not receive this exemption. A supported event needs no payload signature when its handler provably ignores the payload. Payload reads, defaults/destructuring, dynamic dispatch, overwritten or escaped handlers remain unresolved. Metadata listing only an event name does not prove a zero-argument signature: Web Types must explicitly supply an empty argument list to establish that contract, while Vetur event names retain unknown payloads.
-
-Model checks use the consuming package's Vue version. Vue 2 needs a statically resolved `model` option or verified default `value`/`input` mapping; package-local static `extends` and mixins are followed with cycle and package-boundary guards. Vue 3 uses `modelValue`/`update:modelValue`, or the explicit model argument. Unresolved versions, dynamic model mappings and unreadable inherited options remain required skipped checks. The same mapping determines whether `v-model` supplies a required prop. Direct callers of `diagnoseComponentLibraryUsageResult` should provide `vueVersion` and, for mixed-version workspaces, per-file `vueVersions`; an explicit unresolved per-file entry does not inherit the root version.
-
-An unresolved `v-bind` spread blocks a required-prop check only when a required prop may still be missing; explicit props and version-correct `v-model` bindings count as supplied. Direct `analyzeComponentLibraries` callers should also provide per-file `vueVersions` so coverage uses the same event applicability as diagnosis. Irrelevant checks becoming inapplicable does not turn unknown contract dimensions into known ones.
-
-### Project aliases and application ownership
-
-Application discovery reads explicit `compilerOptions.paths` from the consuming package's `tsconfig.json`, or `jsconfig.json` when no tsconfig is present. Local JSONC `extends`, mapping origins and ordered target fallbacks are supported. Declaration-only redirects and erased type imports do not become runtime application edges. Doctor does not infer `@ = src` or execute Vite/Webpack configuration to obtain aliases; unresolved, nonlocal or ambiguous configuration remains visible as incomplete context. Paths cannot escape the consuming package through aliases or symlinks.
-
-Alias matching follows TypeScript precedence: exact matches first, then the longest matching prefix; equal-length prefixes keep declaration order.
-
-Vue 2 constructor registrations are associated with matching root instances through eager runtime imports, including entry/router modules. Registration-only modules are not extra applications; lazy or conditional installs are not proof of global availability. Vue 3 registrations remain scoped to their own application.
-
-A scanned component outside the discovered application graph cannot borrow that application's global registrations. Import and locally register its dependencies, or establish the actual statically discoverable application import path. Doctor does not exclude these files or invent application ownership to make coverage complete.
-
-Known Vue 3 compiler-reserved `Transition`, `TransitionGroup`, `KeepAlive`, `Teleport` and `Suspense` tags are framework work, not third-party component-library targets, and need no application entry to prove that identity. Imported aliases require both genuine template exposure and the owning package's canonical Vue 3 identity. Component facts remain available to custom rules; their library ownership remains unmatched rather than inventing a library contract.
-
-Namespace member tags require proven script-setup exposure. Registering an entire namespace as an Options component does not expose its members: use `components: { Group: Runtime.TransitionGroup }` with `<Group />`. For scanned component usages, a static `is="vue:..."` redirect is classified by its effective target; known builtin targets stay framework-owned, while unknown targets do not inherit the original tag's exemption.
-
-Unknown globals, unexposed imports, uncertain registrations and unsupported Vue subpaths retain incomplete coverage. Vue 2, unresolved primary runtimes, and alias-only inventories without a primary Vue identity remain conservative; this exemption does not select a runtime or assume every import named `vue` is canonical Vue.
-
-Literal `import.meta.glob` calls contribute candidate modules to application reachability without widening diagnostic targets. Relative and project-root paths, a single explicitly mapped alias target, static pattern arrays and exclusions are supported. Lazy candidates do not prove plugin installation; only `{ eager: true }` contributes eager module edges. Dynamic patterns/options, resource queries such as `?raw`, unsupported options and ambiguous aliases remain unresolved. Expansion excludes dependency, nested-package and escaping symlink paths.
-
-Vite's keys-only `Object.keys(import.meta.glob(...))` form contributes no module edges, even with `eager: true`. Expansion preserves literal directory names containing glob metacharacters and disables extglob operators to match Vite's module transform. Patterns requiring `.` or repeated-separator normalization after a dynamic directory remain unresolved because Vite's development and production transforms can load different modules.
-
-## Project ESLint
-
-By default, Doctor uses the consuming project's ESLint when it finds an `eslint.config.*`. Preset imports such as `@antfu/eslint-config` and `@icebreakers/eslint-config`, custom plugins, parsers, processors, options and per-file overrides are loaded by that ESLint. You do not need a Doctor-specific preset adapter.
-
-Use `eslint` in Doctor config to select a mode or a specific ESLint config:
-
-```ts
-import { defineDoctorConfig } from '@daguanren21/vue-doctor'
-
-export default defineDoctorConfig({
-  eslint: {
-    mode: 'project',
-    configFile: './eslint.config.mjs'
+    libraries: [{ package: 'element-plus', aliases: ['@ui'] }],
+    runtimeContracts: true
   }
 })
 ```
 
-| Mode | Behavior |
-| --- | --- |
-| `auto` (default) | Use project config when present; otherwise retain the opt-in built-in ESLint delegates. |
-| `project` | Require project ESLint and a configuration. |
-| `builtin` | Use Doctor's isolated, opt-in ESLint core delegates. |
-| `off` | Disable the general ESLint integration. |
+A package name alone also works: `libraries: ['element-plus']`. Set `autoDetect: false` to check only listed libraries. By default Doctor reads published metadata and type declarations. Enable `runtimeContracts` to supplement them from published source; see [what counts as contract evidence](./reports.md#contract-evidence-sources).
 
-Project mode requires the consuming package to resolve ESLint 9 or newer. `eslint.configFile` is root-relative or absolute and is available in `auto` and `project` modes. It is separate from CLI `--config`, which selects Doctor config. TypeScript ESLint configs follow the consuming ESLint's loader requirements; required loaders must be available to that project.
+### Project aliases and application ownership
 
-The runtime must also satisfy the project's ESLint, parser and plugin Node.js requirements, which may be higher than Doctor's minimum. An incompatible project dependency fails configuration loading.
+When a global component cannot be resolved, check how the consuming file reaches the application that installed it. `ui.libraries[].aliases` identifies a **library**; it does not configure module resolution for your application:
 
-With a scoped run such as `--scope src`, a config found inside that scope also works with ESLint 9's cwd-based lookup; ESLint 10 retains its native per-file lookup. An explicit `eslint.configFile` keeps its normal project-root-relative matching semantics.
+- **Path aliases:** declare [`compilerOptions.paths`](https://www.typescriptlang.org/tsconfig/paths.html) in the consuming package's `tsconfig.json` (`jsconfig.json` if no tsconfig). Local JSONC `extends`, mapping-relative targets and ordered fallbacks are supported. Exact matches win, then longest prefix, then declaration order. Doctor does not assume `@ = src`, execute bundler config, or follow type-only imports, declaration redirects or aliases/symlinks outside the package.
+- **Global registration:** a Vue 3 plugin belongs to the app that installed it. Vue 2 constructor registrations must reach the matching root instance through eager imports, including entry or router modules. Lazy/conditional installs don't prove availability. For a file outside that graph, use a local import/registration or make its actual application import path discoverable.
+- **[Vite glob imports](https://vite.dev/guide/features.html#glob-import):** static relative, root or single-target alias patterns, arrays and exclusions can establish reachability, not extra diagnostic targets. Only `{ eager: true }` establishes eager imports; `Object.keys(import.meta.glob(...))` contributes no imports. Dynamic patterns/options, resource queries, ambiguous aliases and paths needing normalization after a wildcard stay unresolved. Dependency directories, nested packages and escaping symlinks are excluded.
 
-Project rule IDs retain their aliases: `vue/no-mutating-props` becomes `eslint/vue/no-mutating-props`, and `ts/no-explicit-any` becomes `eslint/ts/no-explicit-any`. Findings preserve the severity and location emitted for each file. Doctor `rules` can override report severity or turn off a registered check; it does not change project rule options or expand the project's applicable files.
-
-ESLint ignores apply only to ESLint checks. Vue and component-contract analysis still use Doctor targets. Missing ESLint, invalid config and plugin-loading errors stop the run without falling back to built-in rules. File parse or type-analysis failures leave incomplete coverage.
-
-Configured targets include extensionless files such as `bin/tool`. Processor rule discovery and execution use the same source snapshot, including when its text selects a different virtual-file language. Virtual rules retain their documentation even when they report no findings. A failed snapshot read is not retried from disk: the report retains the read error and a required skipped check instead of claiming complete coverage.
-
-Readable source remains eligible for project ESLint even when Vue Doctor's Vue parser cannot construct any blocks, such as an empty SFC. The project's parser owns ESLint syntax acceptance. ESLint diagnostics for unavailable rules referenced by inline directives are also retained instead of aborting the run.
-
-Vue template text may contain a literal `<`, such as a comparison or character list. Doctor retains that text when both the Vue descriptor and template AST preserve it. Malformed closing tags, duplicate top-level blocks and empty SFCs still leave source analysis incomplete; this does not prevent readable bytes from reaching project ESLint.
-
-## CI and CLI overrides
-
-```bash
-vue-doctor --version
-vue-doctor --fail-on error
-vue-doctor --fail-on warning --fail-on-incomplete-coverage
-vue-doctor --config ./doctor.config.json
-vue-doctor rules list
-vue-doctor rules explain component-prop-required-missing
-```
-
-By default findings and incomplete coverage do not fail local scans. Configuration and operational errors still fail the command. Opt into diagnostic gating with `--fail-on` or config `failOn`, and require complete coverage with `--fail-on-incomplete-coverage` or `failOnIncompleteCoverage: true`.
-
-`--version` (or `-v`) prints the installed Vue Doctor version and exits without loading project configuration or scanning files.
-
-Install a starter GitHub Actions workflow:
-
-```bash
-pnpm exec vue-doctor ci install
-pnpm exec vue-doctor ci install --fail-on warning --force
-```
-
-The generated workflow gates on errors and incomplete coverage by default.
-
-The workflow runs the project's installed Vue Doctor executable (or Yarn's local executable resolution); it never downloads a CLI by registry name. Before enabling CI, add `@daguanren21/vue-doctor` to the project's dev dependencies and commit the package manifest and lockfile so the runner installs the same version. Before registry publication, use a reproducible workspace or artifact dependency instead; developer-machine source links are not portable to hosted runners.
-
-## Changed-file scans
-
-Limit a run to git-changed files (useful in PRs):
-
-```bash
-vue-doctor --changed
-vue-doctor --changed --changed-base origin/main
-vue-doctor --changed --fail-on error --json
-```
-
-Changed files are intersected with the effective scope: explicit `--scope` takes precedence over the project's configured scope. The executable config is loaded once per run. Git paths are resolved relative to the repository root and then restricted to the consuming project, including monorepo subprojects. An empty changed-file set still produces a fresh report for `--json`, `--json-out` and Inspector. Missing or unreadable scan paths appear in `coverage.source.discoveryIssues` and make source coverage partial; a valid empty target set is complete. The generated CI workflow uses an explicit PR base for merge-base comparison and performs a full scan on push.
+**Vue built-ins:** on a confirmed Vue 3 runtime, `Transition`, `TransitionGroup`, `KeepAlive`, `Teleport` and `Suspense` aren't UI-library components. An imported alias must actually be exposed to the template. In the Options API, register the member (`components: { Group: Runtime.TransitionGroup }`), not the namespace. A static `is="vue:..."` uses its redirected target. Unknown globals, unsupported Vue subpaths and an unconfirmed Vue identity do not get this exemption.
 
 ## Local suppression with audit
 
-Suppress one specific rule on the directive line or the following line, with a required reason:
+To allow one known exception, name the rule and explain why in a real script, HTML/template or CSS-family comment:
 
 ```ts
-// vue-doctor-disable-next-line vue-shallow-ref-nested-mutation -- Reviewed replacement flow
+// vue-doctor-disable-next-line vue-shallow-ref-nested-mutation -- A later triggerRef notifies subscribers
 state.value.count++
-state.value.count++ // vue-doctor-disable-line vue-shallow-ref-nested-mutation -- Reviewed replacement flow
 ```
 
-Use actual script, template/HTML or CSS-family comments; text inside strings has no effect. For a multiline comment, `disable-next-line` targets the line after the comment ends. File-wide suppression and wildcard codes are unsupported. Invalid, unknown and unused directives remain in `suppressionAudit`; applied entries retain the original diagnostic, ID, location and reason. Suppression removes matching findings from active diagnostics and severity gates. It does not change execution records, required skips, run status or incomplete-coverage gates. Inspector's Audit view exposes the audit.
+Use `vue-doctor-disable-line` for the comment's own line. For multiline comments, `disable-next-line` starts after the closing delimiter. Strings, wildcard codes and file-wide disables do not suppress findings.
+
+An applied directive removes the finding from active diagnostics and severity gates, **not** from its execution record or coverage. Inspector's Audit view and `suppressionAudit` retain the original finding, ID, location and reason; invalid, unknown and unused directives are visible there too.

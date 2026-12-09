@@ -1,41 +1,38 @@
 # CLI and build-tool integrations
 
-[Quick start](../../README.md) · [Guide](./README.md) · [简体中文](./usage.zh-CN.md)
+[Quick start](./quickstart.md) · [Guide](./README.md) · [简体中文](./usage.zh-CN.md)
+
+Use the CLI for a report you can read, save or use in CI. Use a build adapter for warnings in your usual dev server or build. Neither applies source changes.
 
 ## CLI
 
-Install `@daguanren21/vue-doctor` globally or in your project as described in [Install and scan](../../README.md#install-and-scan). For a project-local installation, run:
+With [Vue Doctor installed in the project](./quickstart.md#install-and-scan), run this from its root. These examples use pnpm; for an npm project, use `npx vue-doctor` in place of `pnpm exec vue-doctor`.
 
 ```bash
 pnpm exec vue-doctor
 ```
 
-The `vue-doctor` command checks the current directory by default and prints a human-readable summary. You can also pass a directory or limit source scanning and diagnostics to a subpath:
+The summary names the project, counts diagnostics by severity and reports coverage. No Doctor manifest is needed: Vue, Vite, Nuxt and component libraries are detected in the project. To change the project root, pass a directory. To keep the root but limit diagnostic targets, pass `--scope`:
 
 ```bash
 pnpm exec vue-doctor ../my-vue-app
 pnpm exec vue-doctor --scope src/features/account
 ```
 
-Interactive terminals show when scanning starts and the measured completion time. Reports with more than 10 findings are grouped by severity and rule, with errors first. The default summary shows up to eight groups and two representative locations per group; counts still describe the full report.
+In an interactive terminal the CLI prints scan progress and elapsed time. Above 10 findings, the summary groups by severity and rule, errors first. It shows up to eight groups and two locations per group; counts and exit gates still use the full report. Check `Coverage` even when there are no findings.
 
-Choose the output you need:
+### Choose an output
 
-```bash
-pnpm exec vue-doctor --verbose
-pnpm exec vue-doctor --inspect
-pnpm exec vue-doctor --json-out doctor-report.json
-./node_modules/.bin/vue-doctor --json
-```
+| If you need… | Run |
+| --- | --- |
+| Every diagnostic, with evidence and suggested fixes | `pnpm exec vue-doctor --verbose` |
+| An interactive [Inspector](./inspector.md) | `pnpm exec vue-doctor --inspect` (stop with `Ctrl+C`) |
+| A complete [raw report](./reports.md) on disk, instead of a summary | `pnpm exec vue-doctor --json-out doctor-report.json` |
+| Only JSON on stdout, for a script or pipe | `./node_modules/.bin/vue-doctor --json` |
 
-- `--verbose` prints every finding, including evidence and fix suggestions.
-- `--inspect` opens the live Inspector; the process stays running until `Ctrl+C`.
-- `--json-out` writes the complete report instead of a terminal summary. Interactive terminals confirm the output path.
-- `--json` keeps stdout machine-readable. Invoke the local executable directly when piping JSON: package-manager wrappers may prepend their own progress messages. With `--json --inspect`, the Inspector URL goes to stderr.
+For a JSON pipe, use the local executable directly: a package-manager wrapper can add its own output. With `--json --inspect`, the Inspector URL goes to stderr. With `--json-out`, an interactive terminal confirms the file path.
 
-Grouping does not suppress diagnostics or change exit gates. Partial or blocked coverage remains explicit: fewer displayed findings do not mean the project is clean.
-
-With the package installed, you can add a project script:
+To give the command a project-local name, add a `doctor` script to `package.json`:
 
 ```json
 {
@@ -45,15 +42,15 @@ With the package installed, you can add a project script:
 }
 ```
 
-Vue, Vite, Nuxt, and component libraries are detected from the consuming project; normal diagnosis does not require a Doctor manifest.
+Run it with `pnpm run doctor`. For a failing CI check rather than a local summary, see [configuration and CI](./configuration.md).
 
 ## Build tools
 
-The build integration is implemented with [`unplugin`](https://github.com/unjs/unplugin). With `@daguanren21/vue-doctor` installed in the consuming project, use the adapter for that project's existing build tool.
+Install `@daguanren21/vue-doctor` **in the project** so the config can import it; a global CLI installation isn't enough. Use the entry for your existing build tool and keep the rest of the project's plugins.
 
-Platform-specific entries keep declarations scoped to that host. Prefer `/vite`, `/webpack`, `/rspack`, `/rollup`, `/rolldown` or `/esbuild` for a single build tool. The advanced `/unplugin` entry exposes upstream's full multi-host API; strict TypeScript consumers of that entry may need its wider optional-host type declarations. This does not apply to the standalone CLI, root API or rule-authoring entries.
+### Vite
 
-Vite:
+Add `vueDoctor()` to `vite.config.ts`. For a Vue 3 project already using `@vitejs/plugin-vue`:
 
 ```ts
 import { defineConfig } from 'vite'
@@ -65,7 +62,11 @@ export default defineConfig({
 })
 ```
 
-webpack:
+Start your usual Vite dev server. Findings appear as non-blocking warnings. Open Doctor in the Vite DevTools hub if installed; otherwise open `/vue-doctor/` on the dev server. The raw JSON endpoint is `/vue-doctor/api/report.json`. To keep warnings but disable the Inspector, use `vueDoctor({ inspector: false })`.
+
+### webpack and Rspack
+
+Add the matching adapter to the `plugins` array of your existing config. For webpack:
 
 ```ts
 import vueDoctor from '@daguanren21/vue-doctor/webpack'
@@ -75,7 +76,7 @@ export default {
 }
 ```
 
-Rspack:
+For Rspack:
 
 ```ts
 import vueDoctor from '@daguanren21/vue-doctor/rspack'
@@ -85,9 +86,26 @@ export default {
 }
 ```
 
-The same package also exports `@daguanren21/vue-doctor/rollup`, `@daguanren21/vue-doctor/rolldown`, and `@daguanren21/vue-doctor/esbuild`. All adapters run the shared Doctor Run; they do not inject application modules.
+Start the project in `development` mode. Doctor emits compilation warnings; it does **not** add Vite's Inspector middleware to either dev server.
 
-Vite, webpack and Rspack run for development by default (`run: 'serve'`). Use `run: 'build'` for production builds or `run: 'both'` for both host modes. Rollup, Rolldown and esbuild are build-only hosts and run Doctor by default:
+### Rollup, Rolldown and esbuild
+
+Use `@daguanren21/vue-doctor/rollup`, `@daguanren21/vue-doctor/rolldown` or `@daguanren21/vue-doctor/esbuild`, respectively. Each exports the plugin as its default export. For example, in an existing Rollup config:
+
+```ts
+import vueDoctor from '@daguanren21/vue-doctor/rollup'
+
+export default {
+  input: 'src/main.js',
+  plugins: [vueDoctor()]
+}
+```
+
+For Rolldown use the `/rolldown` import in its config; for esbuild add the `/esbuild` plugin to the `plugins` array of your `build()` options. Run your normal build. These three hosts run Doctor at build time by default, with non-blocking warnings and no application modules injected.
+
+### Choose when to scan
+
+Vite, webpack and Rspack default to `run: 'serve'`. Use `'build'` for production builds or `'both'` for both modes. For example, to check one feature at build time:
 
 ```ts
 vueDoctor({
@@ -101,9 +119,6 @@ vueDoctor({
 })
 ```
 
-Diagnostics remain non-blocking build warnings. Vite additionally enables the local Inspector by default:
+All six adapters use the same analysis. To fail a CI job on findings or incomplete coverage, use the CLI's [CI settings](./configuration.md), not build warnings.
 
-- Inspector: `/vue-doctor/`
-- Current JSON report: `/vue-doctor/api/report.json`
-
-Set `inspector: false` to disable it. webpack and Rspack receive diagnostics through their compilation warnings; the Vite-only Inspector middleware is not injected into those dev servers.
+Use `/unplugin` only if you need the full multi-host [`unplugin`](https://github.com/unjs/unplugin) API. In strict TypeScript projects that entry may require optional types for other hosts. The single-host entries, standalone CLI, root API and rule-authoring entries don't have that requirement.

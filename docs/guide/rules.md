@@ -1,133 +1,70 @@
 # Rules and Vue version support
 
-[Quick start](../../README.md) · [Guide](./README.md) · [简体中文](./rules.zh-CN.md)
+[Quick start](./quickstart.md) · [Guide](./README.md) · [简体中文](./rules.zh-CN.md)
 
-## Built-in rule selection
+Start with the Vue installation a workspace package actually uses. Then look up a rule to see what it checks and whether to enable it.
 
-Vue diagnostics and the Vite host integration are built in. Official ESLint core rules are registered as `eslint/<rule-name>` and can be enabled explicitly:
+## Check the installed Vue version
 
-```ts
-import { defineDoctorConfig } from '@daguanren21/vue-doctor'
+Run this from the consuming project:
 
-export default defineDoctorConfig({
-  eslint: { mode: 'builtin' },
-  rules: { 'eslint/no-debugger': 'error', 'eslint/eqeqeq': 'warning' }
-})
+```bash
+pnpm exec vue-doctor --json-out doctor-report.json
+pnpm exec vue-doctor rules list vue
+pnpm exec vue-doctor rules explain vue-prefer-use-template-ref
 ```
 
-ESLint delegates default to disabled. Use `vue-doctor rules list` or `vue-doctor rules explain eslint/no-debugger` to inspect them. Detecting a Vite version does not establish Vite diagnostic coverage; coverage comes from rules that actually execute.
+In the report, `inventory.vue.installedVersion` describes the root installation. In a mixed workspace, look at `projectContext.packages[]`: match the target file to its package and read **that package's** `inventory.vue.installedVersion`. A hoisted install can supply it; a range in `dependencies` or `peerDependencies` cannot.
 
-The isolated built-in ESLint engine initializes only for a selected, executable document batch. Its complete official rule catalog remains available without loading every rule implementation; metadata is precomputed for the pinned ESLint version, and a genuinely different installed version is read from its actual rules. Project-ESLint discovery and configuration validation keep their existing behavior.
-
-## Vue migration and correctness checks
-
-Vue adds APIs across minor versions. Older patterns can still compile, so a build may not flag a migration opportunity. Vue Doctor gates migration hints by the installed Vue version.
-
-Each workspace package uses the Vue installation it resolves. A dependency or peer declaration is recorded in the inventory, but is not proof of a runtime version. Without an installed version, version-dependent checks report missing evidence; version-independent checks still run.
-
-For example, Vue 3.5 introduced [`useTemplateRef()`](https://vuejs.org/guide/essentials/template-refs.html#accessing-the-refs). A template ref declared with `ref(null)` still works:
-
-```vue
-<script setup lang="ts">
-import { onMounted, ref } from 'vue'
-
-const input = ref<HTMLInputElement | null>(null)
-
-onMounted(() => input.value?.focus())
-</script>
-
-<template>
-  <input ref="input">
-</template>
-```
-
-On Vue 3.5+, Vue Doctor can recommend the version-aware form:
-
-```vue
-<script setup lang="ts">
-import { onMounted, useTemplateRef } from 'vue'
-
-const input = useTemplateRef('input')
-
-onMounted(() => input.value?.focus())
-</script>
-
-<template>
-  <input ref="input">
-</template>
-```
-
-The template key is explicit in source, and Vue's IDE support and `vue-tsc` can infer `input.value` from the matched element or component.
-
-Enable opt-in modernization hints when `eslint-plugin-vue` is not already reporting the same migration:
-
-```ts
-import { defineDoctorConfig } from '@daguanren21/vue-doctor'
-
-export default defineDoctorConfig({
-  rules: {
-    'vue-prefer-use-template-ref': 'info',
-    'vue-prefer-define-model': 'info'
-  }
-})
-```
-
-Migration and correctness guidance is broader than template refs:
-
-- Replace prop plus `update:*` boilerplate with `defineModel()` when the target is Vue 3.4+.
-- Replace watcher-maintained derived state with `computed()`.
-- Replace `watch(state.count, ...)` snapshots with a getter such as `watch(() => state.count, ...)`.
-- Register watcher cancellation and resource cleanup before async work can become stale.
-- Replace or explicitly trigger nested `shallowRef` state; do not assume a deep mutation is reactive.
-- Keep `reactive()` proxy identity stable instead of reassigning the binding.
-- Use `toRefs()` only with a reactive object, and do not return long-lived `toRaw()` references.
-- Stop detached `effectScope()` instances and avoid reusing a stopped scope.
-- Keep `useTemplateRef()` keys aligned with the template and let Vue own the readonly ref value.
-- Gate `watch` options, watcher/scope pause-resume, `onWatcherCleanup()`, `useId()`, `useTemplateRef()`, `defineModel()`, and App APIs by the installed Vue minor.
-- Check component-library props, events, slots, `v-model`, fallthrough, and event payloads against the installed package version.
-
-Rules that overlap with `eslint-plugin-vue` remain opt-in. Doctor-specific compatibility, package-contract, watcher, lifecycle, reactivity, and coverage checks stay enabled by default.
-
-## Vue AI Skills-informed checks
-
-Five opt-in Vue 3 checks were selected by comparing the community [Vue AI Skills](https://github.com/vuejs-ai/skills) guidance with existing Doctor coverage and the official Vue contracts. They require no skill installation and do not change the default rule selection.
-
-| Rule | What it detects |
+| Runtime | Examples of version-dependent checks |
 | --- | --- |
-| `vue-computed-async-getter` | A proven Vue `computed()` call has an inline async getter. |
-| `vue-computed-source-mutation` | A getter directly writes to stable external reactive state, or sorts/reverses a proven source array in place. |
-| `vue-event-passive-prevent` | A native HTML/SVG listener combines `.passive` with `.prevent`. |
-| `vue-memo-invalid-dependencies` | On Vue 3.2+, `v-memo` receives a literal or object expression rather than an array. |
-| `vue-transition-group-mode` | A static `TransitionGroup` receives a nonempty, statically known `mode` that cannot control list transition order. |
+| Vue 2.7 | `.sync`, `.native` and filters are valid Vue 2 syntax. Checks account for observer/readonly target limits, async `setup()` and async components. |
+| Vue 3 | Checks use Vue 3 app/setup context and computed readonly semantics. `v-memo` requires 3.2+. |
+| Vue 3.4+ | `watch` supports `once`; paired model props and `update:*` events can use `defineModel()`. |
+| Vue 3.5+ | Numeric `deep`, watcher/scope pause and resume, `onWatcherCleanup()`, `useId()`, `useTemplateRef()` and `app.onUnmount()` are available. |
+| Earlier than Vue 2.7 or an unsupported major | Reported as `unsupported`, not treated as the latest Vue. |
+| No resolved version | Reported as `unknown`. Version-independent checks can still run; version-dependent checks cannot assume compatibility. |
 
-Enable the desired checks in the consuming project's configuration:
+A compatibility error means the installed runtime does **not** support the API. A migration hint suggests a supported alternative to code that may still work. For example, on Vue 3.5+, `const input = ref(null)` paired with `<input ref="input">` can become `const input = useTemplateRef('input')` (import `useTemplateRef` from `vue`). The explicit key lets Vue tooling infer the referenced element; the old form is not an error. See [Vue's template ref guide](https://vuejs.org/guide/essentials/template-refs.html#accessing-the-refs).
 
-```ts
-import { defineDoctorConfig } from '@daguanren21/vue-doctor'
+## Choose which rules to run
 
-export default defineDoctorConfig({
-  rules: {
-    'vue-computed-async-getter': 'warning',
-    'vue-computed-source-mutation': 'warning',
-    'vue-event-passive-prevent': 'warning',
-    'vue-memo-invalid-dependencies': 'error',
-    'vue-transition-group-mode': 'warning'
+Doctor checks the consuming package's Vue APIs, reactivity, watchers, lifecycle and component-library contracts. Keep `eslint-plugin-vue` for the project's syntax and style policy. Doctor rules that overlap with it are generally opt-in. Enable just the hints you want in `doctor.config.json`:
+
+```json
+{
+  "rules": {
+    "vue-prefer-define-model": "info",
+    "vue-prefer-use-template-ref": "info"
   }
-})
+}
 ```
 
-The checks are deliberately bounded: computed setters, generator getter bodies, deferred nested functions, getter-local state and array copies are not source mutations. Type-only wrappers do not change binding identity. Indirect getter/helper effects, aliases and class-body effects are not inferred; array-method detection is not whole-program or escape-safe analysis. Unknown memo expressions remain unknown, not invalid; `[]` is valid. Native-listener checks exclude custom/dynamic components and VNode hooks. Vue 2 and unresolved version evidence do not activate these Vue 3 checks.
+`rules list` shows registered rules, **not** which checks passed. `rules explain <code>` gives the problem and remediation. Use the [report's execution records](./reports.md) to tell a disabled rule from one that ran and found nothing.
 
-The guidance does **not** impose Composition API, TypeScript, `shallowRef()` for every primitive, component-size thresholds, or a ban on computed getter parameters. Vue 3.4's previous-value getter parameter remains valid. See Vue's [computed purity](https://vuejs.org/guide/essentials/computed.html#getters-should-be-side-effect-free), [event modifiers](https://vuejs.org/guide/essentials/event-handling.html#event-modifiers), [v-memo contract](https://vuejs.org/api/built-in-directives.html#v-memo), and [TransitionGroup differences](https://vuejs.org/guide/built-ins/transition-group.html#differences-from-transition).
+| If you're reviewing… | Look for… |
+| --- | --- |
+| Watchers | `watch(state.count, ...)` passes a snapshot; use `watch(() => state.count, ...)`. Check cleanup before stale async work, `watchEffect` tracking after `await`, self-updating watchers, and state better expressed as `computed()`. |
+| Reactive state | Nested `shallowRef` changes need replacement or `triggerRef()`. Keep `reactive()` proxy identity stable; watch for shallow/readonly writes, invalid `toRefs()` targets, retained `toRaw()` results and incorrect `customRef` usage. |
+| Lifecycle and scopes | Check SSR setup for browser APIs, stop detached `effectScope()` instances, and do not reuse a stopped scope. Keep template-ref keys in sync and let Vue write the ref. |
+| Installed UI components | Check props, events, payloads, slots, `v-model` and attribute fallthrough against the installed library. If the package doesn't establish support, [inspect coverage](./reports.md) before changing a component. |
+
+Vue API checks follow imports from `vue`, including aliases and namespace imports. A locally shadowed name is not a Vue API; a bare auto-import needs integration evidence. Compiler macros are recognized in unshadowed `<script setup>` usage.
+
+## Optional Vue 3 checks
+
+These five checks draw on [Vue AI Skills](https://github.com/vuejs-ai/skills); no skill installation is needed. Enable a code in `rules` as above. None of them runs as a Vue 3 check against Vue 2 or an unknown runtime.
+
+| Rule | What triggers it |
+| --- | --- |
+| `vue-computed-async-getter` | A Vue `computed()` has an inline async getter. |
+| `vue-computed-source-mutation` | A getter directly writes to external reactive state, or sorts/reverses a known source array in place. Getter-local state, array copies, setters and deferred callbacks don't count; indirect helper, alias and class effects aren't inferred. |
+| `vue-event-passive-prevent` | A native HTML/SVG listener combines `.passive` and `.prevent`. Excludes custom/dynamic components and VNode hooks. |
+| `vue-memo-invalid-dependencies` | On 3.2+, `v-memo` takes a literal scalar or object instead of an array. `[]` is valid; an unknown expression is not rejected. |
+| `vue-transition-group-mode` | A static `TransitionGroup` has a known nonempty `mode`; it cannot order list transitions. |
+
+These are behavior checks, not a mandate to adopt TypeScript or Composition API. A computed getter's previous-value parameter is valid on 3.4+. See Vue's guidance on [computed getters](https://vuejs.org/guide/essentials/computed.html#getters-should-be-side-effect-free), [event modifiers](https://vuejs.org/guide/essentials/event-handling.html#event-modifiers), [`v-memo`](https://vuejs.org/api/built-in-directives.html#v-memo) and [`TransitionGroup`](https://vuejs.org/guide/built-ins/transition-group.html#differences-from-transition).
 
 ## ESLint and Doctor rule ownership
 
-With a project `eslint.config.*`, Doctor uses that project's ESLint and configuration. Preset imports, local plugins, rule options, ignores and file overrides remain owned by the project. Without a config, or in `eslint.mode: 'builtin'`, Doctor uses its isolated opt-in delegates. See [project ESLint configuration](./configuration.md#project-eslint) for mode selection.
-
-Keep `eslint-plugin-vue` for fast single-file syntax and style checks. Vue Doctor's differentiated checks use evidence that a normal ESLint rule does not own: the consuming project's installed Vue minor version, package inventory, global plugin registration, import aliases, component contracts, runtime fallthrough, and cross-file ownership. This is why Vue Doctor can validate an installed UI library's props, events, slots, and `v-model` while also reporting when the available evidence is incomplete.
-
-Rules that duplicate `eslint-plugin-vue` syntax or style checks are opt-in in the default Doctor Run. Set an explicit severity in `rules` to enable one. Doctor-specific API checks remain enabled across `watch()` source validity, self-mutating and stale async watchers, watcher cleanup, async `watchEffect` tracking, derived state, `ref`/`shallowRef`, `reactive`/`shallowReactive`, readonly proxies, detached `effectScope`, `customRef`, `toRefs`, SSR setup, lifecycle behavior, and version-gated Vue APIs.
-
-Vue-version-specific diagnostics are gated by the target project: Vue 2.7 keeps valid `.sync`, `.native`, and filter syntax, while Vue 3 diagnostics are enabled only at the minor version that introduced or removed the relevant API. Vue versions below 2.7 and future unsupported majors are reported as `unsupported` rather than treated as Vue 3.
-
-The version matrix covers Vue 2.7 observer and reactive-target limits, async `setup()`, and async-component differences; Vue 3 app/setup context and readonly-computed contracts; Vue 3.4 watcher `once` and model APIs; and Vue 3.5 numeric deep watchers, watcher/scope pause-resume, `onWatcherCleanup()`, `useId()`, `useTemplateRef()`, and `app.onUnmount()`. Unsupported options are reported as runtime compatibility problems rather than silently interpreted as the latest Vue behavior.
+For a project preset, keep plugins, rule options and file overrides in `eslint.config.*`. To use isolated core rules instead, choose `eslint.mode: 'builtin'` and explicitly enable codes like `eslint/no-debugger` or `eslint/eqeqeq`. See [project ESLint configuration](./configuration.md#project-eslint) for supported modes. If neither the built-ins nor an existing ESLint rule fits, [write a custom check](./custom-rules.md).

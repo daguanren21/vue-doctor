@@ -1,0 +1,58 @@
+/* Shared by the Inspector and documentation at build time. */
+:root, [data-theme='light'] {
+  color-scheme: light;
+  --doctor-bg: #f4f4f1;
+  --doctor-surface: #fff;
+  --doctor-panel: #ecece7;
+  --doctor-code: #f8f8f5;
+  --doctor-border: #e0e0d9;
+  --doctor-border-strong: #868982;
+  --doctor-text: #16181d;
+  --doctor-muted: #525760;
+  --doctor-faint: #646a73;
+  --doctor-accent: #0b6b7e;
+  --doctor-selected: #e5f3f6;
+  --doctor-action-fg: #fff;
+  --doctor-success-fg: #166534;
+  --doctor-success-bg: #e8f5ec;
+  --doctor-warning-fg: #925800;
+  --doctor-warning-bg: #fdf2d6;
+  --doctor-error-fg: #b42336;
+  --doctor-error-bg: #fce8eb;
+  --doctor-shadow-overlay: 0 4px 16px rgb(22 24 29 / 12%);
+}
+
+.dark, [data-theme='dark'] {
+  color-scheme: dark;
+  --doctor-bg: #0d0f12;
+  --doctor-surface: #14171c;
+  --doctor-panel: #1c2027;
+  --doctor-code: #0a0c0f;
+  --doctor-border: #252a33;
+  --doctor-border-strong: #626c7a;
+  --doctor-text: #eceef2;
+  --doctor-muted: #9ca3af;
+  --doctor-faint: #89919d;
+  --doctor-accent: #3ec5d8;
+  --doctor-selected: #112830;
+  --doctor-action-fg: var(--doctor-bg);
+  --doctor-success-fg: #4ec98a;
+  --doctor-success-bg: #12291e;
+  --doctor-warning-fg: #e6b84c;
+  --doctor-warning-bg: #332712;
+  --doctor-error-fg: #f4909a;
+  --doctor-error-bg: #391d23;
+  --doctor-shadow-overlay: 0 4px 16px rgb(0 0 0 / 28%);
+}
+
+:root, .dark, [data-theme] {
+  --doctor-overlay: var(--doctor-surface);
+  --doctor-action: var(--doctor-text);
+  --doctor-on-accent: var(--doctor-action-fg);
+  --doctor-focus: var(--doctor-accent);
+  --doctor-accent-fg: var(--doctor-accent);
+  --doctor-accent-muted: var(--doctor-selected);
+  --doctor-hit-bg: var(--doctor-warning-bg);
+  --doctor-info-fg: var(--doctor-muted);
+  --doctor-info-bg: var(--doctor-panel);
+}

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" color="#0B6B7E">
+  <style>
+    @media (prefers-color-scheme: dark) {
+      svg { color: #3EC5D8; }
+      rect { fill: #14171C; }
+    }
+  </style>
+  <rect width="32" height="32" rx="8" fill="#FFFFFF"/>
+  <!-- 16–32px: V + probe; wider side inset for crop safety -->
+  <path
+    d="M9.25 9 L16 24 L22.75 9"
+    stroke="currentColor"
+    stroke-width="2.75"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="16" cy="14.75" r="2.15" fill="currentColor"/>
+</svg>

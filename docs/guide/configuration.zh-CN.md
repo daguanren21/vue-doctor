@@ -1,171 +1,123 @@
 # 配置与 CI
 
-[快速上手](../../README.zh-CN.md) · [文档索引](./README.zh-CN.md) · [English](./configuration.md)
+[快速上手](./quickstart.zh-CN.md) · [文档索引](./README.zh-CN.md) · [English](./configuration.md)
 
-## 项目配置
+规则的严重度决定问题在报告里怎么显示；CI 的失败条件决定扫描命令何时返回非零。两者可以分开设置。
 
-可选项目配置（按发现顺序生效）：
+## 设置规则严重度和 CI 失败条件
 
-1. `doctor.config.ts`、`.mts`、`.js`、`.mjs`、`.cjs`、`.json`，按此顺序查找。
-2. `vue-doctor.config.*`，后缀顺序与上面一致。
-3. `package.json#vueDoctor`；该字段不存在时读取 `package.json#vue-doctor`。
-
-CLI 显式指定 `--config` 时直接使用该路径，不进行自动发现。
-
-可执行配置模块及其本地 import 以同步模式加载，确保每次实际运行都能读到本地依赖修改。不支持模块顶层 `await`；异步分析放在规则包的 `run()` 中。
+在项目根目录新建 `doctor.config.json`：
 
 ```json
 {
   "scope": "src",
   "rules": {
-    "vue-prefer-use-template-ref": "info",
-    "component-prop-type-mismatch": "error"
+    "component-prop-type-mismatch": "error",
+    "vue-prefer-use-template-ref": "info"
   },
   "failOn": "error",
   "failOnIncompleteCoverage": true
 }
 ```
 
+运行 `pnpm exec vue-doctor`。按这份配置，prop 类型不符会失败，只有模板引用的迁移建议则不会。如果有必需的检查没能完成，即使一条诊断都没有，覆盖不完整也会让命令失败。
+
+| 配置项 | 作用 |
+| --- | --- |
+| `rules[code]` | 用 `error`、`warning`、`info` 启用已注册的规则并指定严重度，用 `off` 关闭。拼错规则编号会报配置错误，即使值是 `off`。可用编号见[规则目录](./rules.zh-CN.md)。 |
+| `failOn` / `--fail-on` | 未抑制的诊断达到指定级别就失败。例如 `warning` 包含警告和错误，`info` 包含所有级别。默认 `never`。 |
+| `failOnIncompleteCoverage` / `--fail-on-incomplete-coverage` | 覆盖状态为 `partial` 或 `blocked` 时失败。默认关闭。见[如何解读报告](./reports.zh-CN.md)。 |
+
+不设失败条件时，命令退出码为 `0` 不代表没有问题；配置错误或运行失败仍会返回非零。只想在这次扫描中提高要求，可以运行：
+
+```bash
+pnpm exec vue-doctor --fail-on warning --fail-on-incomplete-coverage
+```
+
+### 项目配置
+
+`--config ./path/to/config.json` 直接指定 Doctor 配置。没有该参数时，按以下顺序在项目根目录查找，以第一个匹配项为准：
+
+1. `doctor.config.*`，后缀依次为 `.ts`、`.mts`、`.js`、`.mjs`、`.cjs`、`.json`。
+2. `vue-doctor.config.*`，后缀顺序同上。
+3. `package.json` 的 `vueDoctor` 字段；没有该字段时读取 `vue-doctor`。
+
+需要从代码导出配置时，可用 `defineDoctorConfig(...)`。只加载可信模块：配置及其本地导入会在每次运行时同步加载，不支持顶层 `await`。异步分析放到[规则包的 `run()`](./custom-rules.zh-CN.md) 中。只查版本用 `pnpm exec vue-doctor --version`（或 `-v`），不会加载配置。
+
+## 在拉取请求中运行
+
+先把 `@daguanren21/vue-doctor` 加入开发依赖，提交 `package.json` 和锁文件，让 CI 安装与本地一致的 CLI。然后生成并提交工作流：
+
+```bash
+pnpm exec vue-doctor ci install
+```
+
+生成的 `.github/workflows/vue-doctor.yml` 只运行项目安装的命令，不临时下载 CLI。PR 检查与目标分支分叉后的变更；推送至 `main` 或 `master` 则扫描配置范围内的全部目标。默认遇到错误诊断**或**覆盖不完整就失败。已有工作流不会被覆盖；要改为警告也失败并替换文件，用 `pnpm exec vue-doctor ci install --fail-on warning --force`。
+
+### 变更文件扫描
+
+```bash
+pnpm exec vue-doctor --changed
+pnpm exec vue-doctor --changed --changed-base origin/main...HEAD --scope src
+```
+
+本地 `--changed` 通常检查工作区变更，包括未跟踪文件。若只想看已提交的分支变更，用已拉取的基准引用加 `...HEAD`。在 monorepo 中不会扫到其他消费项目：目标是当前项目、有效 `scope` 和变更文件三者的交集；命令行 `--scope` 优先于配置。
+
+范围有效但没有变更时，JSON 和 Inspector 仍会得到本次的新报告。范围不存在或不可读则属于覆盖问题，原因在 `coverage.source.discoveryIssues`。
+
+## 项目 ESLint
+
+发现 [`eslint.config.*` 扁平配置](https://eslint.org/docs/latest/use/configure/configuration-files) 后，Doctor 默认用项目自己的 ESLint 加载预设、插件、解析器、processor、忽略项和逐文件规则。通过 `eslint.mode` 选择：
+
+| 模式 | 适用场景 |
+| --- | --- |
+| `auto`（默认） | 有项目配置就复用；没有时可按需启用内置 ESLint 核心规则。 |
+| `project` | 必须使用项目配置；消费项目需能解析 ESLint 9 或更高版本。 |
+| `builtin` | 不依赖项目 ESLint 配置；显式开启需要的核心规则，如 `"rules": { "eslint/no-debugger": "error" }`。 |
+| `off` | 关闭通用 ESLint 接入，不关闭 Doctor 自带的 Vue 检查。 |
+
+例如，`"eslint": { "mode": "project", "configFile": "./eslint.config.mjs" }` 指定要加载的 ESLint 配置。`eslint.configFile` 仅适用于 `auto`、`project`，可用绝对路径或相对项目根目录的路径。命令行 `--config` 指定的是 **Doctor** 配置。限定扫描范围时也支持 ESLint 9 的目录查找和 ESLint 10 的逐文件查找。
+
+- **规则编号：**保留项目别名，再加 `eslint/` 前缀。例如 `vue/no-mutating-props` 在 Doctor 中是 `eslint/vue/no-mutating-props`。默认保留 ESLint 给出的严重度和位置；Doctor 可覆盖严重度，规则选项和文件匹配仍在 ESLint 中调整。
+- **文件范围：**ESLint 忽略项不影响 Doctor 的 Vue 检查。项目配置可匹配无扩展名文件，也支持 processor 生成的虚拟文件。即使 Doctor 无法解析某个 SFC，项目 ESLint 仍可用自己的解析器检查可读源码。
+- **排错：**找不到项目 ESLint、配置无效、插件或加载器无法加载时，扫描停止，不会退回内置规则。请满足项目 ESLint 及插件的 Node 版本要求，TS 配置还需对应的加载器。单文件读取、解析或类型分析失败则记为覆盖不完整。
+
+## 接入已安装的组件库
+
+默认只分析通过组件导入或全局插件注册发现的库，不遍历所有依赖。用 `ui.libraries` 可指定消费项目能解析的包，不要求它是顶层依赖。例如项目的 `@ui` 实际指向 Element Plus：
+
 ```ts
 import { defineDoctorConfig } from '@daguanren21/vue-doctor'
 
 export default defineDoctorConfig({
   ui: {
-    autoDetect: true,
-    libraries: [
-      'element-plus',
-      { package: '@acme/ui', aliases: ['@ui'] }
-    ]
-  },
-  rules: {
-    'vue-prefer-define-model': 'info'
-  },
-  failOn: 'error'
-})
-```
-
-`ui.libraries` 用于显式接入已安装的 UI/组件库；`aliases` 把项目中的 `@ui` 等 import root 映射回拥有 contract 的包。`autoDetect: true` 会分析源码中通过组件 import 或全局 plugin 注册观察到的包，不会遍历解析 `node_modules` 的每个 dependency。只分析显式配置的组件库时设置 `autoDetect: false`。配置的包从消费项目 `node_modules` 解析，即使它不是顶层 dependency 也能接入。Doctor Run 默认读取 metadata 与 declaration，也会识别 metadata description 明确提到的 slot name。需要用包内发布的 runtime/SFC source 补充不完整的 slot、prop 和 fallthrough contract 时，设置 `ui.runtimeContracts: true`。
-
-仅凭 runtime 创建组件 contract 时，必须验证公开导出，不能只靠文件名或组件名相同。Doctor 会追踪静态包内 ESM/CommonJS 导出，以及受支持的 webpack 入口与 source map 到已发布源码的关联。缺失、过期、越界或不支持的 source map 证据不能证明组件公开可用。支持 Vue 2 的 `<template functional>`，但不会据此推断有状态组件的 attribute/listener 透传或默认 model。
-
-开启 runtime contract 后，包内发布的 SFC 还可提供 Options API `$emit` 调用、已验证的 `setup(props, { emit })` 或 `setup(props, context)` 发射函数、模板监听器和显式 `emits` 声明中的静态事件名。setup 发射函数的别名和嵌套回调只有在词法身份保持一致时才会被追踪；被遮蔽、重赋值、传给未知函数或被覆盖的绑定不构成正向证据。这些只构成正向证据：未找到的事件名、动态发射和不完整的 payload 签名仍保持未知。Doctor 静态解析源码，不执行 prop 默认值或 mixin 工厂，也不会把观察到的事件当成完整的事件列表。
-
-包内发布的 JS、JSX、TS、TSX 模块中，带静态组件名的默认导出也可提供同类交互证据，包括由已验证的 Vue `defineComponent` import 包装的选项。静态包内 `extends` 和 mixin 会保留 model/事件来源，并遵循方法覆盖关系。被修改或传给未知函数的选项绑定、未知继承和动态监听器转发目标不构成支持证明；已被子组件覆盖的继承方法不能再证明该事件存在。
-
-嵌套 class 实例，以及被覆盖的 watcher、访问器回调，不构成组件事件证据。slot、循环、script-setup 和事件处理函数内名为 `$emit` 的局部绑定，不会被误当作组件发射函数。`<script setup>` 会替换普通脚本的 `setup` 回调以及其生成的 `emits` 声明，继承的 SFC 也遵循这一覆盖关系。通过选项别名、容器或回调发生的修改或外传会使继承证据失效；稳定别名仍受支持。Vue 2 与 Vue 3 对继承的 `setup` 执行方式不同，因此不把这类回调当作跨版本事件证明。
-
-事件检查区分“事件是否支持”与“处理函数是否使用 payload”。Vue 2 `.native` 监听根 DOM 元素，不要求组件事件 contract；Vue 3 或版本未知时不作这一豁免。事件支持已证明且处理函数确定不使用 payload 时，不要求 payload 签名。读取 payload、默认值/解构、动态调用、处理函数被覆盖或外传时仍保持未知。metadata 只列出事件名不等于“零参数”：Web Types 必须显式提供空参数列表才能证明零参数签名，Vetur 事件名的 payload 则保持未知。
-
-`v-model` 按消费包的 Vue 版本检查。Vue 2 需要静态确定的 `model` 配置或已验证的默认 `value`/`input` 映射；包内静态 `extends`、mixin 会在循环检测和包边界约束下追踪。Vue 3 使用 `modelValue`/`update:modelValue` 或显式 model 参数。版本未知、动态 model 配置或无法读取的继承配置仍产生必需的跳过记录。同一映射也用于判断 `v-model` 是否提供了必填 prop。直接调用 `diagnoseComponentLibraryUsageResult` 时应传入 `vueVersion`；混合版本工作区可提供按文件区分的 `vueVersions`，文件版本显式未知时不会回退到根版本。
-
-未解析的 `v-bind` spread 只有在必填 prop 可能仍未提供时才阻塞必填检查；显式 prop 和按版本正确映射的 `v-model` 都计入已提供项。直接调用 `analyzeComponentLibraries` 时也应传入按文件区分的 `vueVersions`，让 coverage 与诊断使用相同的事件适用性判断。不适用的检查被移除，不代表未知 contract 维度变成已知。
-
-### 项目别名与应用归属
-
-应用发现读取消费包 `tsconfig.json` 中显式的 `compilerOptions.paths`；不存在 tsconfig 时才读取 `jsconfig.json`。支持本地 JSONC `extends`、映射声明位置和按顺序尝试的目标。仅指向 declaration 的映射和会被擦除的 type import 不进入运行时应用图。Doctor 不猜测 `@ = src`，也不为读取 alias 执行 Vite/Webpack 配置；无法解析、非本地或有歧义的配置仍保留上下文不足。alias 和 symlink 均不能越过消费包边界。
-
-别名匹配遵循 TypeScript 优先级：先精确匹配，再选最长匹配前缀；前缀等长时保留声明顺序。
-
-Vue 2 构造器注册通过同步运行时 import 关联到使用相同构造器的根实例，包括入口和 router 模块。只有注册而没有根实例的模块不再被当作额外应用；懒加载或条件安装不构成全局可用的证明。Vue 3 注册仍归属于各自应用。
-
-扫描到的组件若不在已发现的应用图中，不能借用该应用的全局注册。应显式 import 并局部注册依赖，或建立真实且可静态发现的应用 import 路径。Doctor 不会通过排除这些文件或虚构应用归属让 coverage 变成完整。
-
-已确认 Vue 3 中的 `Transition`、`TransitionGroup`、`KeepAlive`、`Teleport`、`Suspense` 编译器保留标签属于框架本身，不是第三方组件库目标，不需要应用入口来证明这一身份。import 别名还必须具备真实的 template 暴露证据，以及所属包的 canonical Vue 3 identity。组件事实仍提供给自定义规则；组件库归属保持 unmatched，不虚构组件库 contract。
-
-namespace member 标签要求已证明的 script-setup 暴露。把整个 namespace 注册成 Options 组件不会暴露其成员，应使用 `components: { Group: Runtime.TransitionGroup }` 与 `<Group />`。对已扫描到的组件用法，静态 `is="vue:..."` 按实际目标分类：已知内置目标仍归框架，未知目标不会借用原标签的豁免。
-
-未知全局组件、未暴露的 import、不确定的注册和未支持的 Vue subpath 仍保留覆盖缺口。Vue 2、主运行时未知，以及只有 alias 但没有主 Vue identity 的 inventory 仍采用保守判断；这项豁免不会自行选择运行时，也不会把所有名为 `vue` 的 import 都当作真实 Vue。
-
-字面量 `import.meta.glob` 调用会把候选模块加入应用可达图，但不扩大诊断目标。支持相对路径、项目根路径、只有一个显式映射目标的别名，以及静态 pattern 数组和排除项。懒加载候选不证明插件已经安装；只有 `{ eager: true }` 才产生同步模块边。动态 pattern/options、`?raw` 等资源 query、不支持的选项和有歧义的别名仍保持未解析。展开时排除依赖目录、嵌套包和越界 symlink 路径。
-
-Vite 只读取文件名的 `Object.keys(import.meta.glob(...))` 形式不产生模块边，即使设置了 `eager: true`。展开时会保留目录名中 glob 元字符的字面含义，并关闭 extglob 操作符，与 Vite 的模块转换保持一致。动态目录之后含有需要归一化的 `.` 或重复分隔符时，pattern 保持未解析，因为 Vite 开发与生产转换可能加载不同的模块。
-
-## 项目 ESLint
-
-Doctor 默认在发现 `eslint.config.*` 时使用消费项目安装的 ESLint。`@antfu/eslint-config`、`@icebreakers/eslint-config` 等 preset、自定义插件、parser、processor、规则 options 和文件覆盖均交给该 ESLint 加载，无须单独编写 Doctor 适配器。
-
-在 Doctor 配置的 `eslint` 中选择模式或指定 ESLint 配置：
-
-```ts
-import { defineDoctorConfig } from '@daguanren21/vue-doctor'
-
-export default defineDoctorConfig({
-  eslint: {
-    mode: 'project',
-    configFile: './eslint.config.mjs'
+    libraries: [{ package: 'element-plus', aliases: ['@ui'] }],
+    runtimeContracts: true
   }
 })
 ```
 
-| 模式 | 行为 |
-| --- | --- |
-| `auto`（默认） | 有项目配置则复用；没有配置则保留内置 ESLint 规则按需开启的行为。 |
-| `project` | 必须有项目 ESLint 和配置。 |
-| `builtin` | 使用 Doctor 独立执行的可选 ESLint core 规则。 |
-| `off` | 关闭通用 ESLint 接入。 |
+没有别名时，写 `libraries: ['element-plus']` 即可。只分析清单中的库可设 `autoDetect: false`。默认读取已发布的元数据和类型声明；开启 `runtimeContracts` 后，还会从包内源码补充信息。见[组件契约的证据来源](./reports.zh-CN.md#契约证据来源)。
 
-项目模式要求消费包能够解析 ESLint 9 或更新版本。`eslint.configFile` 支持项目根目录相对路径或绝对路径，仅用于 `auto`、`project` 模式。它与选择 Doctor 配置的 CLI `--config` 不同。TypeScript ESLint 配置遵循消费项目 ESLint 的加载要求，所需 loader 应由该项目提供。
+### 项目别名与应用归属
 
-运行时还须满足项目 ESLint、parser 和 plugin 的 Node.js 要求，这些要求可能高于 Doctor 的最低版本。项目依赖不兼容时会作为配置加载错误停止运行。
+找不到全局组件时，先检查当前文件如何连接到注册它的应用。`ui.libraries[].aliases` 说明**组件库**对应哪些导入名，不替代应用自身的路径配置。
 
-使用 `--scope src` 等限定范围时，即使配置只在该范围内，ESLint 9 也能按配置所在目录启动原生查找；ESLint 10 保留逐文件查找。显式 `eslint.configFile` 仍按项目根目录处理文件匹配。
+- **路径别名：**在消费包的 `tsconfig.json` 中声明 [`compilerOptions.paths`](https://www.typescriptlang.org/tsconfig/paths.html)；没有 tsconfig 才读 `jsconfig.json`。支持本地 JSONC `extends`、按声明位置解析的映射以及按顺序尝试的多个目标。先精确匹配，再选最长前缀，等长按声明顺序。Doctor 不假设 `@ = src`，不执行构建配置，也不把仅类型导入、声明文件映射或越出包边界的别名和符号链接当成运行时依赖。
+- **全局注册：**Vue 3 插件只属于安装它的应用。Vue 2 需要沿入口或路由等同步导入路径，将构造器注册关联到对应根实例。懒加载和条件安装不能证明组件全局可用。未接入应用的文件应显式导入并局部注册组件，或补上实际使用的应用导入路径。
+- **[Vite glob 导入](https://cn.vite.dev/guide/features.html#glob-import)：**相对路径、根路径、单一目标别名、静态数组和排除模式可用于确认模块是否可达，不会扩大诊断范围。只有 `{ eager: true }` 表示同步导入；仅用 `Object.keys(import.meta.glob(...))` 取文件名不会导入模块。动态参数、资源查询、有歧义的别名或通配符后还需规范化的路径不能用来确认归属。展开范围不含依赖目录、嵌套包或越界符号链接。
 
-项目规则 ID 保留原别名：`vue/no-mutating-props` 对应 `eslint/vue/no-mutating-props`，`ts/no-explicit-any` 对应 `eslint/ts/no-explicit-any`。每个文件的诊断保留 ESLint 输出的严重度和定位。Doctor `rules` 可以覆盖报告严重度或关闭已注册检查，不修改项目规则 options，也不扩大项目适用文件范围。
-
-ESLint ignore 仅影响 ESLint 检查，Vue 与组件契约分析仍使用 Doctor 的目标范围。缺少 ESLint、无效配置或插件加载失败直接停止运行，不回退内置规则。单文件解析或类型分析失败保留覆盖不足。
-
-配置选中的目标包含 `bin/tool` 这类无扩展名文件。processor 规则发现和正式执行使用同一份源码快照，即使快照文本切换了虚拟文件的语言。虚拟规则没有产生诊断时也保留文档信息。快照读取失败不会重新读盘：报告保留读取错误和必需的跳过记录，不会误报覆盖完整。
-
-可读源码仍交给项目 ESLint 分析，即使 Vue Doctor 的 Vue 解析器无法生成任何块（例如空 SFC）。ESLint 是否接受语法由项目自己的解析器决定。内联指令引用不可用规则时，ESLint 返回的诊断也会保留，不会中断整次扫描。
-
-Vue 模板正文允许比较符号、字符列表等场景中的字面量 `<`；Vue descriptor 与模板 AST 均保留该文本时，Doctor 不再把它误判为解析失败。错误闭合标签、重复顶层块和空 SFC 仍保留源码覆盖不足，但不会阻止可读字节交给项目 ESLint。
-
-## CI 与 CLI 覆盖
-
-```bash
-vue-doctor --version
-vue-doctor --fail-on error
-vue-doctor --fail-on warning --fail-on-incomplete-coverage
-vue-doctor --config ./doctor.config.json
-vue-doctor rules list
-vue-doctor rules explain component-prop-required-missing
-```
-
-本地扫描默认不因诊断或覆盖不足而失败，配置与运行错误仍会导致命令失败。使用 `--fail-on` 或配置 `failOn` 启用诊断门禁，使用 `--fail-on-incomplete-coverage` 或 `failOnIncompleteCoverage: true` 要求覆盖完整。
-
-`--version`（或 `-v`）输出当前安装的 Vue Doctor 版本后直接退出，不加载项目配置或扫描文件。
-
-安装 GitHub Actions 工作流脚手架：
-
-```bash
-pnpm exec vue-doctor ci install
-pnpm exec vue-doctor ci install --fail-on warning --force
-```
-
-生成的工作流默认对 error 诊断和覆盖不足启用门禁。
-
-工作流只运行项目已安装的 Vue Doctor 可执行文件（Yarn 项目使用本地命令解析），不会按注册表包名下载 CLI。启用 CI 前，将 `@daguanren21/vue-doctor` 加入项目开发依赖，并提交 package manifest 和 lockfile，确保 runner 安装相同版本。注册表发布前，可改用可复现的 workspace 或构建产物依赖；开发机的源码链接不能直接用于托管 runner。
-
-## 变更文件扫描
-
-仅扫描 git 变更文件（适合 PR）：
-
-```bash
-vue-doctor --changed
-vue-doctor --changed --changed-base origin/main
-vue-doctor --changed --fail-on error --json
-```
-
-扫描目标取 changed 文件与有效 scope 的交集：显式 `--scope` 优先，否则使用项目配置的 scope。每次运行只加载一次可执行配置。Git 路径先按仓库根解析，再限制到当前消费项目，支持 monorepo 子项目。零变更仍会为 `--json`、`--json-out` 和 Inspector 生成新报告。不存在或不可读的扫描路径写入 `coverage.source.discoveryIssues`，使源码覆盖保持 partial；合法空目标集为 complete。生成的 CI workflow 在 PR 使用显式 base 计算 merge-base，在 push 执行全量扫描。
+**Vue 内置组件：**确认当前包使用 Vue 3 后，`Transition`、`TransitionGroup`、`KeepAlive`、`Teleport`、`Suspense` 不按组件库组件检查。通过别名导入时，模板必须能访问该绑定。在选项式 API 中应注册具体成员（如 `components: { Group: Runtime.TransitionGroup }`），而非整个命名空间。静态 `is="vue:..."` 按实际指向的标签判断；未知全局组件、不支持的 Vue 子路径或无法确认的 Vue 包不享受这项豁免。
 
 ## 局部抑制与审计
 
-按具体规则抑制指令所在行或下一行，必须填写原因：
+确有例外时，在脚本、模板/HTML 或 CSS 类注释中写明具体规则和理由：
 
 ```ts
-// vue-doctor-disable-next-line vue-shallow-ref-nested-mutation -- 已确认此处更新流程
+// vue-doctor-disable-next-line vue-shallow-ref-nested-mutation -- 后续会调用 triggerRef 通知订阅方
 state.value.count++
-state.value.count++ // vue-doctor-disable-line vue-shallow-ref-nested-mutation -- 已确认此处更新流程
 ```
 
-指令必须位于真实的脚本、template/HTML 或 CSS 注释中；字符串中的文本不生效。多行注释的 `disable-next-line` 指向注释结束后的下一行。不支持全文件抑制或通配规则。无效、未知和未命中的指令保留在 `suppressionAudit`，已应用的条目保留原诊断、ID、定位和原因。抑制只移除有效诊断及其严重度门禁，不改变规则执行记录、必需跳过项、运行状态和覆盖不足门禁。Inspector 的审计视图可查看审计。
+要抑制注释所在行，用 `vue-doctor-disable-line`。多行注释的 `disable-next-line` 指向结束符的下一行。字符串里的指令、通配符和整文件禁用均不生效。
+
+命中后，诊断不再参与严重度判断，但规则执行记录和覆盖状态不变。Inspector 的审计页和报告的 `suppressionAudit` 会保留原始诊断、ID、位置和理由；无效、未知或未命中的指令也可在这里排查。

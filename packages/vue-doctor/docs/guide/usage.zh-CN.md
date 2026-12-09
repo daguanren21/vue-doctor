@@ -1,41 +1,38 @@
 # CLI 与构建工具集成
 
-[快速上手](../../README.zh-CN.md) · [文档索引](./README.zh-CN.md) · [English](./usage.md)
+[快速上手](./quickstart.zh-CN.md) · [文档索引](./README.zh-CN.md) · [English](./usage.md)
+
+要在终端查看结果、保存报告或让 CI 决定是否通过，用 CLI。想在平时启动项目或构建时看到诊断，用项目对应的构建插件。两种方式都不会自动改源码。
 
 ## CLI
 
-按[安装与扫描](../../README.zh-CN.md#安装与扫描)全局安装或在项目中安装 `@daguanren21/vue-doctor`。使用项目内安装时运行：
+按[安装与扫描](./quickstart.zh-CN.md#安装与扫描)在项目内安装 Vue Doctor，然后在项目根目录运行。示例使用 pnpm；npm 项目把 `pnpm exec vue-doctor` 换成 `npx vue-doctor` 即可。
 
 ```bash
 pnpm exec vue-doctor
 ```
 
-`vue-doctor` 默认检查当前目录并输出人类可读的摘要。也可以传入目录，或把源码扫描和诊断限制在某个子路径：
+终端会显示检查的项目、各严重级别的诊断数量和覆盖情况。Doctor 会从项目中识别 Vue、Vite、Nuxt 和组件库，不需要单独的清单文件。要换项目，传入目录；要保留项目根目录、只查其中一部分，使用 `--scope`：
 
 ```bash
 pnpm exec vue-doctor ../my-vue-app
 pnpm exec vue-doctor --scope src/features/account
 ```
 
-交互终端会显示扫描开始和实际耗时。超过 10 条诊断时，默认按严重级别与规则分组，错误优先；最多展示 8 组，每组最多列出 2 个代表位置，计数仍对应完整报告。
+交互终端会提示扫描开始并显示耗时。超过 10 条诊断时，摘要按严重程度和规则分组，错误排在前面；最多显示 8 组，每组 2 个位置。总数和退出状态仍按完整报告计算。即使没有诊断，也应查看 `Coverage`。
 
-按需选择输出方式：
+### 选择输出方式
 
-```bash
-pnpm exec vue-doctor --verbose
-pnpm exec vue-doctor --inspect
-pnpm exec vue-doctor --json-out doctor-report.json
-./node_modules/.bin/vue-doctor --json
-```
+| 想得到什么 | 运行 |
+| --- | --- |
+| 全部诊断、证据和修复建议 | `pnpm exec vue-doctor --verbose` |
+| 可浏览的 [Inspector](./inspector.zh-CN.md) | `pnpm exec vue-doctor --inspect`，按 `Ctrl+C` 退出 |
+| 不打印摘要，直接保存[完整报告](./reports.zh-CN.md) | `pnpm exec vue-doctor --json-out doctor-report.json` |
+| 只向 stdout 输出 JSON，传给其他程序 | `./node_modules/.bin/vue-doctor --json` |
 
-- `--verbose` 展示每条诊断及其证据和修复建议。
-- `--inspect` 打开实时 Inspector，进程持续运行，按 `Ctrl+C` 停止。
-- `--json-out` 写入完整报告，不输出终端摘要；交互终端会提示保存路径。
-- `--json` 保持 stdout 为机器可读的 JSON。通过管道处理 JSON 时直接调用本地可执行文件，避免包管理器在前面插入自己的进度日志。与 `--inspect` 一起使用时，Inspector 地址输出到 stderr。
+通过管道传 JSON 时直接用本地可执行文件，避免包管理器把进度信息写入 stdout。`--json --inspect` 会把 Inspector 地址写到 stderr。使用 `--json-out` 时，交互终端会提示文件保存位置。
 
-分组不会抑制诊断，也不改变退出门禁。覆盖不完整或受阻仍会明确显示；展示条目减少不代表项目干净。
-
-安装后，可以添加项目 script：
+如果团队习惯用项目脚本，可以在 `package.json` 中添加：
 
 ```json
 {
@@ -45,15 +42,15 @@ pnpm exec vue-doctor --json-out doctor-report.json
 }
 ```
 
-Vue、Vite、Nuxt 和组件库会从消费项目中自动检测；正常诊断不需要 Doctor manifest。
+之后运行 `pnpm run doctor` 即可。需要在 CI 中阻止不符合要求的改动时，见[配置与 CI](./configuration.zh-CN.md)。
 
 ## 构建工具
 
-构建集成基于 [`unplugin`](https://github.com/unjs/unplugin)。在消费项目中安装 `@daguanren21/vue-doctor` 后，按项目已有的构建工具使用对应 adapter。
+**在项目内**安装 `@daguanren21/vue-doctor`，让构建配置能导入插件；只装全局 CLI 不够。按现有构建工具选入口，保留原来的插件。
 
-平台专用入口只关联对应宿主的类型。单一构建工具优先使用 `/vite`、`/webpack`、`/rspack`、`/rollup`、`/rolldown` 或 `/esbuild`。高级 `/unplugin` 入口暴露上游完整多宿主 API，严格 TypeScript 检查可能需要更广的可选宿主类型声明；独立 CLI、根 API 和规则编写入口不受此限制。
+### Vite
 
-Vite：
+把 `vueDoctor()` 加进 `vite.config.ts`。以已经在用 `@vitejs/plugin-vue` 的 Vue 3 项目为例：
 
 ```ts
 import { defineConfig } from 'vite'
@@ -65,7 +62,11 @@ export default defineConfig({
 })
 ```
 
-webpack：
+正常启动 Vite 开发服务器。诊断会作为警告输出，不会阻断构建。装有 Vite DevTools 时，在其工作区打开 Doctor；没有宿主时，访问开发服务器上的 `/vue-doctor/`。原始报告地址为 `/vue-doctor/api/report.json`。只想保留警告、不需要 Inspector，可改用 `vueDoctor({ inspector: false })`。
+
+### webpack 与 Rspack
+
+在现有配置的 `plugins` 数组里追加对应插件。webpack 项目使用：
 
 ```ts
 import vueDoctor from '@daguanren21/vue-doctor/webpack'
@@ -75,7 +76,7 @@ export default {
 }
 ```
 
-Rspack：
+Rspack 项目使用：
 
 ```ts
 import vueDoctor from '@daguanren21/vue-doctor/rspack'
@@ -85,9 +86,26 @@ export default {
 }
 ```
 
-同一包还提供 `@daguanren21/vue-doctor/rollup`、`@daguanren21/vue-doctor/rolldown` 和 `@daguanren21/vue-doctor/esbuild`。所有 adapter 都运行共享 Doctor Run，不向应用注入模块。
+以 `development` 模式启动项目，即可在编译警告中看到诊断。这两种开发服务器都不会挂载 Vite 专用的 Inspector 中间件。
 
-Vite、webpack 和 Rspack 默认在开发阶段运行（`run: 'serve'`）。生产构建使用 `run: 'build'`，两种 host 模式都运行则使用 `run: 'both'`。Rollup、Rolldown 和 esbuild 属于 build-only 宿主，默认会运行 Doctor：
+### Rollup、Rolldown 与 esbuild
+
+分别从 `@daguanren21/vue-doctor/rollup`、`@daguanren21/vue-doctor/rolldown` 或 `@daguanren21/vue-doctor/esbuild` 导入默认插件。以 Rollup 配置为例：
+
+```ts
+import vueDoctor from '@daguanren21/vue-doctor/rollup'
+
+export default {
+  input: 'src/main.js',
+  plugins: [vueDoctor()]
+}
+```
+
+Rolldown 项目改用 `/rolldown` 入口；esbuild 项目把 `/esbuild` 插件加入 `build()` 配置的 `plugins` 数组。运行项目原来的构建命令即可。这三种工具默认在构建时运行 Doctor，诊断以非阻塞警告输出，不向应用注入模块。
+
+### 选择扫描时机
+
+Vite、webpack 和 Rspack 默认使用 `run: 'serve'`，即只在开发阶段运行。只查生产构建用 `'build'`，两种模式都查用 `'both'`。例如，构建时只检查一个功能目录：
 
 ```ts
 vueDoctor({
@@ -101,9 +119,6 @@ vueDoctor({
 })
 ```
 
-诊断始终以非阻塞构建 warning 输出。Vite 还会默认启用本地 Inspector：
+六种插件使用同一套分析。要让 CI 因诊断或覆盖不完整而失败，请使用 [CLI 的 CI 配置](./configuration.zh-CN.md)，不要依赖构建警告。
 
-- Inspector：`/vue-doctor/`
-- 当前 JSON 报告：`/vue-doctor/api/report.json`
-
-设置 `inspector: false` 可关闭。webpack 和 Rspack 通过 compilation warnings 接收诊断；Vite 专用的 Inspector middleware 不会注入它们的 dev server。
+只有需要 [`unplugin`](https://github.com/unjs/unplugin) 的完整多宿主 API 时才选 `/unplugin`。在严格 TypeScript 项目中，该入口可能要求安装其他宿主的可选类型。单一构建工具的专用入口、独立 CLI、根 API 和规则编写入口都没有这项要求。

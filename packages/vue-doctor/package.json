@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "license": "MIT",
   "type": "module",
+  "homepage": "https://daguanren21.github.io/vue-doctor/",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/daguanren21/vue-doctor.git",
