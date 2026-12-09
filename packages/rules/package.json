@@ -22,7 +22,7 @@
     "@babel/types": "8.1.5",
     "@daguanren21/vue-doctor-core": "workspace:*",
     "@daguanren21/vue-doctor-source": "workspace:*",
-    "oxc-parser": "0.161.0"
+    "oxc-parser": "0.162.0"
   },
   "scripts": {
     "build": "tsdown src/index.ts --format esm --dts",

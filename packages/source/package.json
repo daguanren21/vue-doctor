@@ -20,7 +20,7 @@
     "@typescript-eslint/visitor-keys": "8.74.0",
     "@vue/compiler-sfc": "3.5.47",
     "espree": "11.2.0",
-    "oxc-parser": "0.161.0",
+    "oxc-parser": "0.162.0",
     "typescript": "6.0.3",
     "vue-eslint-parser": "10.5.1"
   },
