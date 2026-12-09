@@ -35,3 +35,8 @@ jobs:
 
       - name: Verify public workspace
         run: pnpm release:check
+
+      - name: Build the documentation site
+        env:
+          DOCS_BASE_PATH: /vue-doctor
+        run: pnpm docs:build

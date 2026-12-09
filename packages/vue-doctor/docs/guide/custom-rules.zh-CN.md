@@ -1,10 +1,12 @@
 # 编写自定义 AST 规则
 
-[快速上手](../../README.zh-CN.md) · [文档索引](./README.zh-CN.md) · [English](./custom-rules.md)
+[快速上手](./quickstart.zh-CN.md) · [文档索引](./README.zh-CN.md) · [English](./custom-rules.md)
+
+现有规则覆盖不了项目约束时，再编写自定义规则。下面用一条很小的 `var` 检查走通流程：找到语法节点、报告位置、在项目中启用，最后验证改动前后的结果。如果业务需求只是禁用 `var`，直接用现成的 ESLint 规则即可。
 
 ## 定义并导出规则包
 
-下面两个文件组成可运行的本地规则包。项目可以解析 `@daguanren21/vue-doctor` 后，将规则模块保存为 `doctor-rules.ts`。从公开入口 `@daguanren21/vue-doctor/rules` 导入编写 API；这个 Oxc 示例不需要内部包路径或额外安装解析器。
+准备一个已安装 `@daguanren21/vue-doctor` 的项目，使用受支持的 Node 版本（`^22.18.0 || >=24.11.0`）。在项目根目录创建 `doctor-rules.ts`，不需要另装解析器：
 
 ```ts
 import { defineRule, defineRules, oxcRule } from '@daguanren21/vue-doctor/rules'
@@ -15,7 +17,7 @@ export const teamRules = defineRules({
     'no-var': defineRule({
       meta: {
         title: '使用块级作用域声明',
-        description: '使用 let 或 const 声明变量。',
+        description: '用 let 或 const 代替 var。',
         domain: 'conventions',
         defaultSeverity: 'warning'
       },
@@ -30,31 +32,16 @@ export const teamRules = defineRules({
           }
         }
       })
-    }),
-    'no-debugger': defineRule({
-      meta: {
-        title: '移除 debugger 语句',
-        description: '不要提交 debugger 语句。',
-        domain: 'conventions',
-        defaultSeverity: 'error'
-      },
-      check: oxcRule({
-        create(context) {
-          return {
-            DebuggerStatement(node) {
-              context.report({ node, message: '请移除此 debugger 语句。' })
-            }
-          }
-        }
-      })
     })
   }
 })
 ```
 
+`defineRules` 用包名和规则名组成完整编号 `team/no-var`。将命中的 `node` 传给 `context.report`，报告才会指向对应的声明；即使把声明放在 Vue 内联脚本中，也能定位到原文件。
+
 ## 导入并注册规则包
 
-在模块旁边保存可执行配置 `doctor.config.ts`：
+在同一目录创建 `doctor.config.ts`。仅导入模块并不会启用规则包，还要把它放入 `rulePacks`。这里顺便将规则的默认警告提升为错误：
 
 ```ts
 import { defineDoctorConfig } from '@daguanren21/vue-doctor'
@@ -62,80 +49,52 @@ import { teamRules } from './doctor-rules.ts'
 
 export default defineDoctorConfig({
   rulePacks: [teamRules],
-  rules: {
-    'team/no-var': 'warning',
-    'team/no-debugger': 'error'
-  }
+  rules: { 'team/no-var': 'error' }
 })
 ```
 
-`defineRule` 定义单条检查，`oxcRule` 提供脚本 AST visitor，`defineRules` 将它们组合成一个导出的规则包。规则包名与对象 key 生成完整 code `team/no-var` 和 `team/no-debugger`。在 `rules` 中用完整 code 设置 `error`、`warning`、`info` 或 `off`。自定义规则接入已有规则目录、局部抑制审计和覆盖率门禁。`config.rules` 中出现未注册的 code 会直接报配置错误，即使严重度设为 `off` 也一样。
+配置和规则包**都会执行代码**，只加载可信来源。JSON 配置不能导入规则函数。通过 JavaScript API 传入的 `rulePacks` 会替换配置文件里的整个列表；传 `[]` 会禁用外部规则包。
 
-`defineRules` 会自动记录执行证据。如果直接实现 `DoctorRulePack.run`，应为每条已启用规则返回对应的 `checks` 记录。缺少执行证据会使覆盖不完整，只有空 `diagnostics` 不能证明运行 clean。已声明的人工、运行时或规范待定验证在明确完成之前仍保持待验收状态。
+## 验证报错、修复和无法解析三种结果
 
-跨项目共享时，从自建包的公开入口导出 `teamRules`，消费项目在配置中导入该导出，替代相对路径模块。消费项目需要可以解析 `@daguanren21/vue-doctor`；可复用规则包应将兼容版本的 `@daguanren21/vue-doctor` 声明为 peer dependency。使用公开的 `@daguanren21/vue-doctor/rules` 入口，不依赖工作区源码路径。Doctor 不会安装或下载规则包，项目必须已经能够解析对应包。
-
-配置与导入的规则包属于受信任的可执行代码，JSON 配置不能导入执行函数。每个导入的规则包都必须放入 `rulePacks`，仅 import 不会启用。API 内联传入的 `rulePacks` 替换文件配置列表，传 `[]` 可禁用外部规则包。
-
-私有策略应保存在公开仓库之外，例如单独分发的私有包或外部本地模块。如需放在 checkout 中，策略模块和私有配置都应保持未被跟踪，并在本地忽略（例如通过 `.git/info/exclude`）。忽略已跟踪的文件不会将它从发布内容或历史记录中移除。公开发布时仅保留中性的示例，不包含凭据、私有包名或内部路径。
-
-## 触发两条检查
-
-在临时消费项目中创建 `src/rule-demo.ts`：
+在临时项目的 `src/rule-demo.ts` 中写入：
 
 ```ts
 var attempts = 0
-debugger
 export { attempts }
 ```
 
-然后执行：
-
 ```bash
-./node_modules/.bin/vue-doctor --config ./doctor.config.ts --scope src/rule-demo.ts --json
-pnpm exec vue-doctor rules explain team/no-debugger --config ./doctor.config.ts
+pnpm exec vue-doctor rules explain team/no-var
+pnpm exec vue-doctor --scope src/rule-demo.ts --json-out rule-demo-report.json
 ```
 
-示例应产生带源码位置的 `team/no-var` warning 与 `team/no-debugger` error。其他已启用检查仍可能产生诊断或覆盖缺口。将 `var` 改为 `let`，并删除 `debugger`，即可修复这两条诊断；这不代表整体覆盖已完整。这些是教学用的小规则，已有 ESLint 规则满足需求时应优先复用。
+1. `rules explain` 应能找到刚注册的规则。打开 `rule-demo-report.json`，在 `diagnostics` 中找 `code` 为 `team/no-var` 的项：严重度应是 `error`，`primaryLocation` 应指向第 1 行。
+2. 将 `var` 改为 `const`，重新扫描。这条诊断应当消失，`checks` 中对应的状态仍应为 `checked`。这才能区分“改对了”和“没启用规则”。
+3. 要验证解析失败的情况，可在临时文件里试写 `const = 0`。`team/no-var` 应产生原因是 `parse-failed` 的必需跳过记录，而不是通过。其他规则仍可能报告各自的问题。
 
-## 解析后端与证据
+自定义规则同样支持[严重度门禁和局部抑制](./configuration.zh-CN.md)。要判断整个项目本次是否检查通过，还应看[完整报告](./reports.zh-CN.md)。
 
-`oxcRule` 使用 Oxc 的 ESTree/TS-ESTree 节点。visitor 的 key 为 `VariableDeclaration` 等节点名，也支持 `VariableDeclaration:exit`；更细的匹配条件写在回调中。该适配器不支持任意 ESLint selector 字符串。支持 JS、TS、JSX、TSX 和 Vue 内联脚本块。`context.text(node)` 读取原始块文本，`context.location(node)` 将 UTF-16 偏移映射为完整文件的一基行列。AST 修改只作用于当前规则，不修改项目源码，也不传播到其他规则。
+## 选择解析器或规则引擎
 
-只需要语法树时优先使用 Oxc。Vue Doctor 也用它提取独立模块的导入和应用初始化信息。Vue 模板表达式除了 AST，还需要 token 和注释，以便 `vue-eslint-parser` 将位置映射回原始 SFC。在 [Oxc 的 JavaScript API 提供 token 流](https://github.com/oxc-project/oxc/issues/30996)之前，Doctor 在此处使用 Babel 8。模板语法错误仍记为解析失败，不换另一套语法重试。
+| 规则需要什么 | 选择哪种接口 |
+| --- | --- |
+| JS、TS、JSX、TSX 或 Vue 内联脚本的语法节点 | `@daguanren21/vue-doctor/rules` 的 `oxcRule`。访问器按 `VariableDeclaration`、`VariableDeclaration:exit` 等节点名编写，具体匹配条件写在回调里。不支持任意 ESLint 选择器。 |
+| Babel 插件或词法作用域 | 同一入口的 `babelRule`。回调接收 Babel `NodePath`，可用 `path.scope.getBinding(name)` 查询绑定，按需声明 `requires: { scope: true }`、配置 `parserOptions.plugins`。SFC 的每个脚本块各有作用域。 |
+| [ESLint 选择器](https://eslint.org/docs/latest/extend/selectors)、注释、作用域或 Vue 模板解析服务 | `@daguanren21/vue-doctor/rules-eslint` 的 `estreeRule` 接受原生 ESLint RuleModule，可直接写 `VariableDeclaration[kind="var"]` 这样的选择器。规则可能共享解析上下文，只读 AST，不要修改它。 |
+| 已有 ESLint 规则或项目类型信息 | 使用 `@daguanren21/vue-doctor/rules-eslint` 的 `eslintRule({ module, options, typed: true })`。类型检查需要消费项目的 `tsconfig.json` 或 `jsconfig.json` 覆盖目标文件；纯语法 RuleModule 可省略 `typed`。 |
+| 模块图、文件原始字节或其他解析器 | 使用 `@daguanren21/vue-doctor/rules` 的 `defineRuleEngine` 和 `engineRule`，再用 `defineRules` 注册。 |
 
-需要 Babel 语法插件或原生 Babel visitor 时，使用 `babelRule`。回调收到 `NodePath`，可通过 `path.scope.getBinding(name)` 查询词法绑定；需要作用域时声明 `requires: { scope: true }`，额外语法通过 `parserOptions.plugins` 启用。Babel 与 Oxc 的节点结构不同。Vue 的每个内联脚本块拥有独立的遍历和词法作用域。Babel 后端要求 Node `^22.18.0 || >=24.11.0`，仅在选用时加载；Oxc 规则保留 Vue Doctor 现有的 Node 支持范围。
+Oxc 和 Babel 都可用 `context.text(node)` 读取脚本块原文，用 `context.location(node)` 将 UTF-16 偏移映射到原文件（行列从 1 开始）。两种 AST 的节点结构不同；修改节点不会写回文件，也不会传到其他规则。要检查模板表达式，请用 Vue 模板解析服务，而非脚本访问器。
 
-`requires` 支持声明 `syntax`、`scope`、`types` 能力。Oxc 提供语法分析，Babel 提供语法与词法作用域分析；两个适配器都不提供 TypeScript 项目类型检查器，请求 `types` 会记录必需能力缺失。已有模板规则和类型规则继续使用各自的专用引擎。解析器需要显式选择，语法错误不会触发自动切换。源码缺失、外部脚本块、不支持的语言、解析失败或规则回调异常都会产生必需跳过记录，并影响覆盖率。
+### 声明所需的输入和能力
 
-规则元数据还可以通过 `meta.requires` 声明源代码块和 Vue 版本证据要求。脚本适配器无法提供组件归属和契约证据，相关要求会产生必需跳过记录。声明为 `manual`、`runtime` 或 `policy-pending` 的规则保留对应验证状态，AST 遍历不会完成这些验收检查。
+脚本检查可请求 `syntax`、`scope`、`types`。Oxc 提供语法树，Babel 还提供词法作用域，两者都不提供 TypeScript 项目类型检查器。可用 `meta.requires` 声明需要哪些源码块或 Vue 版本信息；脚本适配器无法确认组件归属或组件库接口。输入缺失、外部脚本块、语言不支持、解析失败或回调报错都会留下必需跳过记录，不会换解析器重试。
 
-需要 ESLint selector、注释、词法 scope、Vue template parser services 或项目类型信息时，从 `@daguanren21/vue-doctor/rules-eslint` 使用 ESTree 适配器：
+`defineRules` 会记录脚本检查的执行情况。自己实现引擎或 `DoctorRulePack.run` 时，每条已启用规则都要返回一条 `checks` 记录；抛出异常、缺少记录或返回无效结果都不能算覆盖完整。声明为 `manual`、`runtime` 或 `policy-pending` 的项不能靠一次 AST 遍历验收。
 
-```ts
-import { defineRule, defineRules } from '@daguanren21/vue-doctor/rules'
-import { estreeRule } from '@daguanren21/vue-doctor/rules-eslint'
+## 跨项目共享规则包
 
-const teamRules = defineRules({
-  name: 'team',
-  rules: {
-    'no-var': defineRule({
-      meta: { title: '使用块级作用域声明', description: '使用 let 或 const。' },
-      check: estreeRule({
-        meta: { schema: [] },
-        create(context) {
-          return {
-            'VariableDeclaration[kind="var"]'(node) {
-              context.report({ node, message: '请使用 let 或 const。' })
-            }
-          }
-        }
-      })
-    })
-  }
-})
-```
+从自建包的公开入口导出规则包，在消费项目的配置中导入。将兼容版本的 `@daguanren21/vue-doctor` 声明为 peer dependency，只用其公开的 `/rules` 或 `/rules-eslint` 入口，不依赖工作区内部源码路径。Doctor 不下载规则包，消费项目须能自行解析该包。
 
-`eslintRule({ module, options, typed: true })` 可接入官方 RuleModule 或需要类型的检查；类型检查必须有消费项目的 `tsconfig.json` 或 `jsconfig.json`，并使用真实的 TypeScript program 和节点映射。Vue 模板服务使用 `vue-eslint-parser` AST；SFC 描述与脚本原文由 Vue compiler-sfc 提取。单包运行时要求 Node 22.18+ 或 24.11+，保留 Vue 2.7／3 支持。
-
-同一个 ESLint engine 在一次运行中批量执行独立规则，每个文件最多一轮普通检查和一轮类型检查。ESTree 规则共享该轮解析上下文，应该只读 AST；Oxc／Babel 的每条规则仍使用独立 AST 副本。更特殊的图分析、原始字节或其他解析器可以用 `defineRuleEngine` 与 `engineRule` 接入同一个 `defineRules`：每条规则仍要返回独立的执行记录，异常、缺失记录或非法结果会留下必需跳过记录。
+私有策略放在单独的私有包或公开仓库之外。如果本地文件必须放在检出目录，规则模块**和**私有配置都应保持未跟踪，并在本地忽略。忽略已跟踪文件并不会清除历史，也不会将它从已发布的包中移除。

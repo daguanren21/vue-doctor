@@ -17,10 +17,14 @@ for (const project of list) {
   const path = relative(root, directory).split(sep).join('/')
   assert(path !== 'packages/rule-pack-company', 'Private extensions must stay outside the public workspace.')
   if (directory === resolve(root)) continue
-  assert(path.startsWith('packages/') && !path.includes('../'), `Unexpected release workspace: ${path}`)
   const manifest = JSON.parse(await readFile(resolve(directory, 'package.json'), 'utf8'))
-  assert(/^@daguanren21\/vue-doctor(?:-[a-z0-9-]+)?$/.test(manifest.name), `Unexpected package: ${manifest.name}`)
-  assert(Array.isArray(manifest.files) && manifest.files.length > 0, `Missing runtime file allowlist: ${manifest.name}`)
+  if (path === 'apps/docs') {
+    assert.equal(manifest.name, '@daguanren21/vue-doctor-docs', 'Unexpected documentation workspace.')
+  } else {
+    assert(path.startsWith('packages/') && !path.includes('../'), `Unexpected release workspace: ${path}`)
+    assert(/^@daguanren21\/vue-doctor(?:-[a-z0-9-]+)?$/.test(manifest.name), `Unexpected package: ${manifest.name}`)
+    assert(Array.isArray(manifest.files) && manifest.files.length > 0, `Missing runtime file allowlist: ${manifest.name}`)
+  }
   if (manifest.name === '@daguanren21/vue-doctor') {
     assert.equal(path, 'packages/vue-doctor', 'The public facade must own the CLI package.')
     assert(manifest.private !== true, 'The CLI facade must remain publishable.')

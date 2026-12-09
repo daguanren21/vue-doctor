@@ -27,6 +27,8 @@
     "release:publish": "repo release ci --mode publish",
     "release:oidc-audit": "repo release ci --mode oidc-audit",
     "build": "pnpm -r --sort run build",
+    "docs:dev": "pnpm --filter @daguanren21/vue-doctor-docs dev",
+    "docs:build": "pnpm --filter @daguanren21/vue-doctor-docs docs:build",
     "test": "vitest run",
     "typecheck": "pnpm build && pnpm -r --sort run typecheck",
     "check": "pnpm typecheck && pnpm test && pnpm bench:check",

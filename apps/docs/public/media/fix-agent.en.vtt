@@ -1,0 +1,16 @@
+WEBVTT
+
+00:00:00.400 --> 00:00:04.000
+Line 7: the repeated list item has no key.
+
+00:00:04.400 --> 00:00:08.200
+In Inspector, send this finding to the paired agent.
+
+00:00:08.500 --> 00:00:12.000
+OMP receives the selected file and line over MCP.
+
+00:00:12.400 --> 00:00:16.200
+OMP adds :key="orbit.id" with its file tool.
+
+00:00:16.600 --> 00:00:20.600
+Doctor checks the rule again. One warning becomes zero.

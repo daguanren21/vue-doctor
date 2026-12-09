@@ -6,6 +6,16 @@ node_modules/
 dist/
 **/dist/
 *.tsbuildinfo
+/apps/docs/.next/
+/apps/docs/.source/
+/apps/docs/content/generated/
+/apps/docs/next-env.d.ts
+/apps/docs/out/
+/apps/docs/cache/
+/apps/docs/film/proof/
+/apps/docs/film/contact-sheet.png
+# Production renders use the synthetic demo data. Keep recording sessions local.
+/apps/docs/film/evidence/
 
 # local doctor output
 .vue-doctor/

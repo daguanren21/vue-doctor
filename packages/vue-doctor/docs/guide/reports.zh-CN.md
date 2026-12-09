@@ -1,91 +1,77 @@
 # 报告与覆盖率
 
-[快速上手](../../README.zh-CN.md) · [文档索引](./README.zh-CN.md) · [English](./reports.md)
+[快速上手](./quickstart.zh-CN.md) · [文档索引](./README.zh-CN.md) · [English](./reports.md)
 
-## JavaScript API
-
-公开 facade 返回的报告与 CLI、Vite 集成使用的是同一个模型：
-
-```ts
-import { runDoctor } from '@daguanren21/vue-doctor'
-
-const report = await runDoctor()
-```
-
-`runDoctor()` 默认使用当前目录。集成需要明确项目位置或源码子路径时，可以传入 `{ root }` 或 `{ scope }`。可选的 `{ files }` 精确文件列表进一步限制有效 scope 内的源码文件，支持相对 root 的路径或绝对路径；`files: []` 会生成零目标的新报告。非法 scope 或目标路径仍会记录覆盖问题，空目标列表也会验证 scope。
-
-诊断目标与 `projectContext` 分开。局部扫描仍会读取相关应用入口和目标集之外的注册信息。库存从每个消费包所在位置解析实际安装包，支持父工作区安装和 npm alias。Vue 版本和插件注册分别关联所属包、所属应用；影响组件分析的未知应用归属写入 `coverage.source.contextIssues`。
-
-## JSON 报告
-
-命令行自动化可以把 JSON 输出到 stdout，或写入文件：
-
-```bash
-vue-doctor --json
-vue-doctor --json-out .vue-doctor/report.json
-```
-
-两种方式都使用共享的 `DoctorReport` 模型：
-
-```json
-{
-  "schemaVersion": 1,
-  "run": {
-    "status": "complete",
-    "target": { "mode": "project", "scopes": [], "files": [] }
-  },
-  "project": {
-    "root": "/path/to/project",
-    "vueFramework": "vue3",
-    "uiLibraries": ["element-plus"]
-  },
-  "inventory": { "root": "/path/to/project", "packages": {} },
-  "coverage": {
-    "status": "complete",
-    "source": { "status": "complete", "scannedFileCount": 0, "failedFiles": [] },
-    "componentLibraries": []
-  },
-  "diagnostics": [],
-  "checks": [],
-  "suppressionAudit": []
-}
-```
-
-新报告使用 schema version 1。没有版本字段的报告按 legacy v0 读取；Inspector 会拒绝不支持的未来版本。`diagnostics[].id` 是 `vd1:` 开头的诊断事实指纹，不随 checkout 目录、Git 归属、严重度策略和数组顺序变化；源码或证据变化可以改变 ID。`primaryLocation` 明确声明 `file`、`line`、`point` 或 `range` 精度：已有行列号统一从 1 开始，范围结束位置不包含在内；缺失列号保持未知。`fixes` 是修复建议（`kind: 'suggestion'`），可选的 `edits` 单独保存明确的文本编辑。Inspector 只预览这些字段。
-
-## 诊断与覆盖率
-
-可选的 `ruleCatalogs` 保存本次运行发现的规则元数据，包括零诊断的项目 ESLint 规则，不包含可执行插件或规则函数。`rulePacks` 继续只记录显式启用的外部规则包及其执行情况。
-
-报告新增 `diagnostics[].domain`、`tags`、`rulePack` 和 `domainCoverage`。问题领域包括组件库契约、CSS/样式、交互行为、Vue 语法与 API、TypeScript、Vite 和规范建议；未声明领域的规则归入“未分类”。每条诊断只有一个主要领域，跨领域标签不会重复增加计数。Inspector 按领域分组，可搜索标签，也可从规则页点击标签查看相关诊断。
-
-领域覆盖分别记录 `not-covered`、`not-reported`、`partial` 和 `complete`；规则数量表示已注册的规则定义。尚未接入 Vite 规则包时，Vite 明确显示“未覆盖”，检测到安装版本不等于完成 Vite 检查。顶层 `checks` 统一记录内置与外部规则的执行状态，包括禁用、不适用、证据不足和部分执行。未知 Vue 版本和源码块解析失败有明确原因；人工、运行时及规范待定项仍属待验收。`rulePacks` 继续只描述显式启用的外部规则包。配置中的未知规则 code 会作为配置错误停止运行，包括配置为 `off` 的未知 code。
-
-Vue API 检查追踪来自 `vue` 的真实导入，支持 named alias 和 namespace，并排除局部同名遮蔽。编译宏只在未遮蔽的 `<script setup>` 中识别。自动导入的裸名称需要集成方提供明确证据，名称本身不能证明它是 Vue API。
-
-缺失事件、slot 或 model 更新事件，只在相关 acceptance 边界被证明 closed 时报告 unsupported；open 边界接受使用，unknown 或冲突边界记录必需检查跳过。事件处理器可以少接参数、改名或忽略参数。payload 诊断要求完整签名，只有所有重载提供的参数数量都少于处理器必需参数时才触发；optional 与 rest 信息会保留。
-
-Prop 检查保留 Vue 的值语义：`count="1"` 是字符串，`:count="1"` 才是数字。布尔属性的省略值、空字符串和属性名字符串遵循 Vue 转换规则。已安装契约无法确定 String/Boolean 构造器优先级，或受类型约束的动态值无法解析时，类型检查保持不完整，不会凭空认定兼容。
-
-`diagnostics` 包含针对已检测组件用法的确定性发现，例如不支持的 prop、event、slot 或 `v-model`，以及不兼容的事件 payload。每条 diagnostic 都包含 code、severity、confidence、evidence 和 suggested fixes。
-
-只有在组件 prop 边界与 Vue attribute 透传边界都被证明确实 closed 时，缺失的 prop 才会报告为 unsupported。`$attrs` 只表示一条转发边，Vue Doctor 会继续检查接收它的内部组件是否声明或安全转发了当前 attribute；原生根元素也必须由已安装的 DOM 类型证据确认支持该 attribute。无法解析完整转发链时默认只保留 partial coverage，避免报告被 info 淹没；需要逐用法信息时可配置 `rules['component-attribute-unverified'] = 'info'`。
-
-`coverage` 描述 Vue Doctor 能够确认多少信息。整体状态为 `complete`、`partial` 或 `blocked`，并分别记录源码扫描覆盖情况和每个组件库的 contract coverage。缺失或不完整的 contract knowledge 写入受影响组件库的 `coverage.componentLibraries[].problems`；`diagnostics` 只保留有证据支持的代码问题。
-
-这种区分让自动化系统能够分辨“发现了问题”和“检查无法完整确认”。
-
-## 契约证据来源
-
-Vue Doctor 会优先使用已安装包发布的组件元数据，包括 `web-types` 和 Vetur metadata。TypeScript declaration files 会补充这些证据；当元数据为空，或某个 contract dimension 仍然未知时，类型声明可以提供组件 contract。
-
-每个组件库的 `coverage.componentLibraries[].contractSources` 会记录 contract knowledge 的来源，例如 adapter、`web-types`、Vetur metadata 或 TypeScript declarations，并附带相关 evidence location。因此，使用者既能看到结论，也能看到它的 provenance。
+读报告先分清两件事：**代码里发现了什么问题？这次有哪些检查没能做完？** 前者看 `diagnostics`，后者看 `coverage` 和跳过记录。
 
 ## 什么时候算 clean
 
-只有同时满足以下两个条件，一次运行才是 clean：
+| 报告结果 | 如何处理 |
+| --- | --- |
+| 有未抑制的诊断 | 到 `primaryLocation` 查看源码，对照 `evidence` 和 `fixes` 判断改法。有诊断时也可能同时有覆盖缺口。 |
+| 没有诊断，但覆盖为 `partial`、`blocked`，或有必需检查被跳过 | 应标记为**检查不完整**。沿跳过记录或覆盖问题查找缺失的文件、版本或组件接口依据。 |
+| 没有诊断、覆盖为 `complete`，且没有必需检查被跳过 | **本次目标和已启用规则**检查通过。目标文件数为零，不代表检查了整个项目。 |
 
-1. `diagnostics` 为空。
-2. `coverage.status` 为 `complete`。
+命令返回 `0` 只能说明没有触发配置的 [CI 失败条件](./configuration.zh-CN.md)，不一定是 clean。[Inspector](./inspector.zh-CN.md) 中筛选后没有结果，也不能替代整份报告。
 
-零 diagnostics 但 coverage 为 `partial` 或 `blocked`，只表示 Vue Doctor 在能够分析的证据范围内没有发现问题。CI 和 agent 应把这种状态报告为检查不完整，而不是 clean。
+## JSON 报告
+
+将完整报告保存为文件，或把 JSON 写到标准输出供工具读取：
+
+```bash
+pnpm exec vue-doctor --json-out .vue-doctor/report.json
+./node_modules/.bin/vue-doctor --json
+```
+
+CLI、构建工具集成和 JavaScript API 均使用 `DoctorReport`。按问题找字段，不必从头读完整个 JSON：
+
+| 要回答的问题 | 看哪些字段 |
+| --- | --- |
+| 到底扫了哪些文件？ | `run.target` 下的 `mode`、`scopes`、`files` 区分全项目、指定范围和文件列表。`inventory` 记录依赖，`projectContext` 说明目标文件属于哪个包或应用、有哪些注册。 |
+| 问题在哪里？ | `diagnostics[]` 给出 `code`、`severity`、`confidence`、`message`、证据和修改建议。`domain`、`tags`、`rulePack` 可用于分组；跨领域标签不会重复增加诊断数。 |
+| 规则执行了吗？ | `checks[]` 记录内置和外部规则。`disabled`、`not-applicable` 表示未启用或不适用，不等于 `partial` 或 `unavailable`。`manual`、`runtime`、`policy-pending` 仍待验证。`skippedChecks[]` 给出跳过原因，并标明该项是否必需。 |
+| 为什么覆盖不完整？ | 在 `coverage.source` 下，`discoveryIssues` 记录目标路径问题，`failedFiles` 记录文件读取或解析失败，`contextIssues` 记录导入或应用归属不明。组件库问题看 `coverage.componentLibraries[]` 中的 `problems` 和 `contractSources`。 |
+| 某个领域检查到什么程度？ | `domainCoverage[]` 区分 `not-covered`、`not-reported`、`partial`、`complete`。`ruleCount` 是已注册规则数，不是通过数。检测到 Vite 版本不等于执行了 Vite 规则。 |
+| 哪些规则和例外生效了？ | `ruleCatalogs` 是可序列化的规则元数据，项目 ESLint 规则即使没有诊断也可出现在这里。`rulePacks` 只描述显式启用的外部规则包。`suppressionAudit` 保存抑制指令及其命中的诊断。 |
+
+### 定位问题、比对 ID 和查看修复建议
+
+`primaryLocation.precision` 为 `file`、`line`、`point` 或 `range`。已有行列号从 1 开始，范围不含结束位置；没有列号就是未知，并非第 1 列。
+
+跨次比对用 `diagnostics[].id`，不要用数组下标。这个以 `vd1:` 开头的指纹不受检出目录、Git 归属、严重度配置或排序影响。源码位置或证据变化时，ID 也可能变化。
+
+`fixes` 只给建议（`kind: 'suggestion'`），可选的 `edits` 才是明确的文本替换。Inspector 提供预览，不会应用修改。当前报告使用 `schemaVersion: 1`；无版本字段的报告按旧版 v0 读取。不支持的未来版本会被 Inspector 拒绝。
+
+## 契约证据来源
+
+遇到组件接口问题，先在该库的 `contractSources` 中找**依据来自哪个文件**。Doctor 会读取包适配器、Web Types、Vetur 元数据（包括明确提及的插槽名）和 TypeScript 类型声明。有些接口只有源码能确认，此时可[开启 `ui.runtimeContracts`](./configuration.zh-CN.md)。
+
+仅靠源码识别组件时，同名文件不能证明组件对外可用。须从包的公开导出沿静态 ESM/CommonJS 路径或支持的 webpack 入口和 source map 找到发布的源码；缺失、过期或指向包外的映射不算。支持 SFC，以及 JS、JSX、TS、TSX 中默认导出且名称可确认的组件（包括从 Vue 导入的 `defineComponent()` 包装）。读取源码不会执行 prop 默认值或 mixin 工厂。
+
+### 为什么有时是“无法检查”，而不是“不支持”
+
+| 用法 | 判断依据 |
+| --- | --- |
+| 未声明的 prop 或透传属性 | prop 列表和属性透传都能排除该名称，才报不支持。`$attrs` 只是转发：内部组件须声明或继续转发该属性，原生根元素则需已安装的 DOM 类型支持它。路径不明时默认记为覆盖不完整；需要逐处提示，可将 `component-attribute-unverified` 设为 `info`。 |
+| prop 值或 `v-bind` 展开 | `count="1"` 是文本，`:count="1"` 才是数字。布尔值转换取决于构造器及其顺序；类型受限但值无法推断时不能算通过。即使 `v-bind` 展开不明，只要显式 prop 或按当前版本映射的 `v-model` 已提供所有必填项，就不影响必填检查。 |
+| 缺少事件、插槽或 model 更新事件 | 只有能确认列表封闭时才报缺失；允许扩展则接受，依据不明或冲突则记为必需检查跳过。静态 `$emit` 或已确认属于 `setup` 的 emit 只证明**这一个事件名**，不能证明列表完整。Vue 2 的 `.native` 监听根 DOM，不要求存在同名组件事件。 |
+| 事件参数 | 处理函数可以少接参数、改名或忽略参数。事件名已确认且处理函数不使用参数时，无须知道签名。需要参数时，只有完整签名的**每个重载**都给不够才报告不匹配；可选和剩余参数也参与判断。Vetur 中的事件名、Web Types 中没有参数列表的事件都不等于零参数。 |
+| `v-model` | Vue 3 使用 `modelValue` / `update:modelValue` 或显式命名的 model；Vue 2 要有静态 `model` 选项或经验证的 `value` / `input` 默认映射。动态映射、版本未知、继承配置不可读时保留必需跳过项。不能从 Vue 2 `<template functional>` 推断有状态组件的透传或默认 model。 |
+
+从源码识别事件时还要确认作用域和覆盖关系。局部同名的 `$emit`、被重新赋值的 emit、嵌套类的方法和已被覆盖的 watcher 不能代表组件。可追踪包内静态 `extends`、mixin，但不会把已覆盖的方法、传给未知代码的选项或继承的 `setup` 回调当作事件证明。SFC 的 `<script setup>` 优先于普通或继承的 `setup`。动态转发目标或处理函数无法确定时，仍标为未知。
+
+## JavaScript API
+
+集成时直接复用公开的汇总函数，不必自己重写 clean 的判断：
+
+```ts
+import { runDoctor, summarizeDoctorReport } from '@daguanren21/vue-doctor'
+
+const report = await runDoctor()
+const { isClean, diagnosticCount, requiredSkippedCheckCount } = summarizeDoctorReport(report)
+console.log({ isClean, diagnosticCount, requiredSkippedCheckCount, coverage: report.coverage.status })
+```
+
+`runDoctor()` 默认扫描当前目录。用 `root` 指定项目、`scope` 限定子路径；`files` 在有效范围内再按文件筛选，支持相对根目录的路径或绝对路径。`files: []` 会生成新的零目标报告，但无效 `scope` 仍是覆盖问题。为确认应用归属，Doctor 可以读取范围外的入口，而不会把入口变成诊断目标。
+
+直接调用 `diagnoseComponentLibraryUsageResult` 时，传入 `vueVersion`；混合版本工作区还应传入逐文件的 `vueVersions`。文件版本显式标为未知时，不会回退到根项目版本。底层调用 `analyzeComponentLibraries` 时也要提供相同的 `vueVersions`，使覆盖统计和诊断使用同一依据。

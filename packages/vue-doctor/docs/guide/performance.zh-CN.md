@@ -1,29 +1,55 @@
 # 性能与分析会话
 
-[快速上手](../../README.zh-CN.md) · [文档索引](./README.zh-CN.md) · [English](./performance.md)
+[快速上手](./quickstart.zh-CN.md) · [文档索引](./README.zh-CN.md) · [English](./performance.md)
 
-至少有 512 个源码文件且未缓存源码达到 1 MB 时，Doctor Run 会使用有界 Piscina worker pool 并行解析。每个文件的分析结果和带版本的组件 contract 会写入操作系统用户缓存；后续 CLI、Inspector、构建工具和 `--changed` 运行会直接复用未变化文件。缓存 key 包含源码内容、文件路径、Vue 版本、package 版本与 contract evidence 内容。声明缓存还会验证 TypeScript 实际读取的文件、传递声明、配置和模块解析 probe；输入变化后重新分析。无法可靠验证的本地包或链接包跳过持久契约缓存，不同调用方拿到的结果相互隔离。
+## 第二次扫描为什么还慢？
 
-缓存存储是可选优化。无效缓存事实会被丢弃并重新分析；缓存位置不可用或不可写不会阻止源码分析。源码读取和解析失败仍会进入报告，非法缓存 API 参数仍然报错。
+在已经安装 Vue Doctor 的项目中打开交互终端，依次运行下面三条命令。比较时不要改文件、配置或扫描范围：
 
-冷启动测试可设置 `VUE_DOCTOR_DISABLE_CACHE=1`。高级 CI 调优可使用 `VUE_DOCTOR_MAX_THREADS`、`VUE_DOCTOR_PARALLEL_THRESHOLD` 和 `VUE_DOCTOR_PARALLEL_MIN_BYTES`；默认最多 4 个 worker、512 个文件，并要求至少 1 MB 未缓存源码才启动 worker。
+```sh
+pnpm exec vue-doctor .
+pnpm exec vue-doctor .
+VUE_DOCTOR_DISABLE_CACHE=1 pnpm exec vue-doctor .
+```
 
-构建 adapter 和 CLI Inspector 各自持有分析会话。同一代的并发请求共享正在运行的分析，文件变化进入新一代；较早的响应不会覆盖较新的 Inspector 结果。会话复用有容量限制、按内容指纹索引的源码事实和惰性 worker pool，并在宿主关闭时释放。每次显式重新扫描都会加载配置并验证契约依赖。
+先确认三次的目标、诊断数量和覆盖情况一致，再比较 `Scan finished in …s` 的耗时。第三次只对本次运行禁用持久缓存，不会清空缓存。即使命中，也要读取输入、判断是否变化，不保证重复扫描一定更快。
 
-自定义宿主可使用相同生命周期：
+CLI、Inspector、构建插件和 `--changed` 扫描共用系统用户缓存。输入一致时，之前的单文件分析结果和对应版本的组件库契约都可以复用。
+
+如果每次都像第一次一样慢，先排查：
+
+- **输入是否真的没变？** 文件位置、源码内容、Vue 和组件库版本、契约证据都会影响复用。对于类型声明，Doctor 还会核对 TypeScript 实际读取的文件、间接引用的声明、配置和模块解析结果。无法验证的本地包或链接包不会复用持久契约缓存。
+- **CI 是否保留了可写缓存？** 缓存损坏会重新分析，目录不可用或不可写也不会阻断检查。这不影响报错规则：源码读取或解析失败仍会记录到报告，传给缓存 API 的参数非法仍会报错。
+- **是谁发起了新扫描？** 浏览 Inspector 只读取不可变快照。显式复扫会启动分析；如果提供了分析函数，轮询旧版原始报告接口也会刷新报告。只是想查看诊断时，用 [Inspector](./inspector.zh-CN.md) 即可。
+
+## 大项目为什么没有启用并行？
+
+默认需要同时满足两个条件：扫描目标中有至少 512 个可参与源码分析的文件，且未命中的源码合计至少 1,000,000 字节。项目很大但未缓存的代码很少时，不一定会启动 Piscina 工作线程。
+
+| CI 环境变量 | 默认值 | 控制什么 |
+| --- | --- | --- |
+| `VUE_DOCTOR_MAX_THREADS` | 4 | 工作线程上限，实际数量还受可用 CPU 限制 |
+| `VUE_DOCTOR_PARALLEL_THRESHOLD` | 512 | 扫描目标中可参与源码分析的最少文件数 |
+| `VUE_DOCTOR_PARALLEL_MIN_BYTES` | 1,000,000 | 仍需分析的源码最少字节数 |
+
+## 自定义宿主如何复用扫描？
+
+构建插件和 CLI Inspector 已经管理各自的会话。如果是自己编写集成，同一项目和范围只需创建一个会话。从项目根目录运行以下 ES 模块，`invalidate` 中的路径换成项目里的源码文件：
 
 ```ts
 import { createDoctorAnalysisSession } from '@daguanren21/vue-doctor'
 
-const session = createDoctorAnalysisSession({ root: '/path/to/project', scope: 'src' })
+const session = createDoctorAnalysisSession({ root: '.', scope: 'src' })
 try {
-  const report = await session.run()
+  await session.run()
   session.invalidate('src/App.vue')
-  const updated = await session.run()
-  console.log(report.run, updated.run, session.getStats())
+  const report = await session.run()
+  console.log(report.coverage.status, session.getStats())
 } finally {
   await session.close()
 }
 ```
 
-运行计时和缓存计数通过 `getStats()` 获取，不写入报告。
+`invalidate()` 只通知会话哪些输入有变化，不会改文件，也不会立即扫描。下次 `run()` 才重新检查项目，同时加载配置、核对契约依赖。同一轮扫描尚未结束时，并发请求会共用这次分析；输入变化后，旧结果不会覆盖新结果。不同调用方拿到的结果不会互相污染。
+
+耗时看 `getStats().lastRun` 中的各阶段时间；解析次数、缓存命中和工作线程池启动次数看 `getStats().source`。这些统计不写入原始报告。宿主退出前调用 `close()`，释放有容量限制的内存缓存和已启动的工作线程。
