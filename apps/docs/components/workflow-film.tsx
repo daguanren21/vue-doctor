@@ -50,27 +50,13 @@ export function WorkflowFilm({ lang }: { lang: string }) {
         aria-expanded={open}
         aria-controls="workflow-film-dialog"
       >
-        <span className="film-thumb" aria-hidden="true">
-          <img
-            src={`${film}-poster.jpg`}
-            alt=""
-            width="160"
-            height="90"
-            decoding="async"
-          />
-          <span className="film-thumb-play">
-            <svg width="11" height="12" viewBox="0 0 12 12" fill="currentColor">
-              <path d="M2.5 1.75a.6.6 0 0 1 .9-.52l7.1 4.25a.6.6 0 0 1 0 1.04L3.4 10.77a.6.6 0 0 1-.9-.52V1.75Z" />
-            </svg>
-          </span>
+        <span className="film-trigger-play" aria-hidden="true">
+          <svg width="10" height="11" viewBox="0 0 12 12" fill="currentColor">
+            <path d="M2.5 1.75a.6.6 0 0 1 .9-.52l7.1 4.25a.6.6 0 0 1 0 1.04L3.4 10.77a.6.6 0 0 1-.9-.52V1.75Z" />
+          </svg>
         </span>
-        <span className="film-trigger-copy">
-          <span className="film-trigger-title">
-            {zh ? `看 ${duration} 秒演示` : `Watch the ${duration}s demo`}
-          </span>
-          <span className="film-trigger-meta">
-            {zh ? 'Inspector → MCP → 复扫验证' : 'Inspector → MCP → rescan'}
-          </span>
+        <span className="film-trigger-label">
+          {zh ? `看 ${duration} 秒演示` : `Watch ${duration}s demo`}
         </span>
       </button>
 

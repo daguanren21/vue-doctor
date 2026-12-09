@@ -86,6 +86,7 @@ export default async function Home({ params }: PageProps<'/[lang]'>) {
                   </svg>
                 </span>
                 <span>Vue 2.7 &amp; Vue 3</span>
+                <span className="home-meta-sep" aria-hidden="true" />
                 <a href={npmVersion ? `${npmUrl}/v/${npmVersion}` : npmUrl}>{npmVersion ? `npm v${npmVersion}` : 'npm'}</a>
               </p>
 
@@ -114,13 +115,10 @@ export default async function Home({ params }: PageProps<'/[lang]'>) {
                   {zh ? '快速上手' : 'Quick start'}
                   <span aria-hidden="true">→</span>
                 </Link>
-                <Link className="home-btn-secondary" href={docs}>
-                  {zh ? '文档介绍' : 'Introduction'}
-                </Link>
+                <WorkflowFilm lang={lang} />
               </div>
 
               <HomeCommand zh={zh} />
-              <WorkflowFilm lang={lang} />
             </div>
 
             <div className="home-hero-visual">
