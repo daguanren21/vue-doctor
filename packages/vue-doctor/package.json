@@ -79,7 +79,7 @@
     "eslint": "10.16.0",
     "espree": "11.2.0",
     "jiti": "2.7.0",
-    "oxc-parser": "0.161.0",
+    "oxc-parser": "0.162.0",
     "p-map": "7.1.2",
     "piscina": "5.4.0",
     "resolve.exports": "2.0.4",
