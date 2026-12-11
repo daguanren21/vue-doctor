@@ -10,7 +10,7 @@
   "devEngines": {
     "runtime": {
       "name": "node",
-      "version": "26.12.1",
+      "version": "26.15.0",
       "onFail": "download"
     }
   },
@@ -38,7 +38,7 @@
     "bench:ci": "pnpm build && pnpm bench:check"
   },
   "devDependencies": {
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "repoctl": "6.6.13",
     "tinybench": "6.2.5",
     "tsdown": "0.23.8",
