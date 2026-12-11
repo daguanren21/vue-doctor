@@ -12,7 +12,7 @@
     "@fumadocs/language": "0.2.22",
     "fumadocs-core": "16.20.0",
     "fumadocs-mdx": "16.0.0",
-    "fumadocs-ui": "npm:@fumadocs/base-ui@16.20.0",
+    "fumadocs-ui": "npm:@fumadocs/base-ui@16.20.4",
     "next": "16.5.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"
