@@ -13,15 +13,17 @@ import type {
   CoverageStatus,
   DoctorCoverage,
   ProjectContext,
-  ProjectContextIssue
+  ProjectContextIssue,
+  ProjectPackageContext
 } from '@daguanren21/vue-doctor-core'
 import {
   classifyComponentPropSupport,
+  ContractNameIndex,
   isComponentEventListener,
   type ComponentUsageContractMatch
 } from '@daguanren21/vue-doctor-rule-pack-component-library'
 import type { VueComponentUsage, VueSourceUsageReport } from '@daguanren21/vue-doctor-source'
-import { isFrameworkComponentUsage } from './framework-components.js'
+import { indexTargetPackages, isFrameworkComponentUsage } from './framework-components.js'
 
 export interface AnalyzeComponentLibrariesOptions {
   source: VueSourceUsageReport
@@ -46,11 +48,7 @@ interface CandidateState {
   candidate: ContractCandidate
   detected: boolean
   detectedUsageCount: number
-  matched: Array<{
-    usage: VueComponentUsage
-    contract: ComponentContract
-    contracts: ComponentContractMap
-  }>
+  matched: ComponentUsageContractMatch[]
   unmatchedAfterAttribution: boolean
   ambiguous: boolean
   ownershipProblems: CoverageProblem[]
@@ -69,40 +67,62 @@ const statusRank: Record<CoverageStatus, number> = {
 }
 
 export async function analyzeComponentLibraries(
-  options: AnalyzeComponentLibrariesOptions
+  options: AnalyzeComponentLibrariesOptions,
+  selection?: {
+    owners: ReadonlyMap<string, ProjectPackageContext>
+    libraryUsages: readonly VueComponentUsage[]
+  }
 ): Promise<ComponentLibraryAnalysis> {
-  const candidates = await Promise.all(options.libraries.map(async (library) => ({
+  const owners = selection?.owners ?? indexTargetPackages(options.projectContext)
+  const names = selection && options.libraries.some(library =>
+    library.runtime === false && library.artifacts.declarationEntries.length > 0
+  ) ? collectLookupNames(selection.libraryUsages) : undefined
+  const candidates = await Promise.all(options.libraries.map(async library => ({
     library,
-    contracts: await extractContracts(library)
+    contracts: await extractContracts(library, names)
   })))
+  const byPackage = new Map<ProjectPackageContext, ContractCandidate[]>()
+  for (const pkg of options.projectContext?.packages ?? []) {
+    const allowed = Object.values(pkg.inventory.packages)
+    byPackage.set(pkg, candidates.filter(candidate => allowed.some(identity =>
+      isSamePackageIdentity(identity, candidate.library.package)
+    )))
+  }
   const states = new Map(candidates.map((candidate) => [candidate, createCandidateState(candidate)]))
   const matches: ComponentUsageContractMatch[] = []
   const ownership: ComponentOwnership[] = []
+  const pluginsByApp = new Map<string | undefined, Set<string>>()
+  for (const plugin of options.source.globalPlugins) {
+    const name = plugin.package.packageName
+    if (!name) continue
+    const names = pluginsByApp.get(plugin.applicationId)
+    if (names) names.add(name)
+    else pluginsByApp.set(plugin.applicationId, new Set([name]))
+  }
 
   for (const usage of options.source.components) {
-    if (isFrameworkComponentUsage(usage, options.projectContext)) {
+    const owner = owners.get(usage.file)
+    if (isFrameworkComponentUsage(usage, owner)) {
       ownership.push({ status: 'unmatched', candidates: [] })
       continue
     }
-    const scopedCandidates = candidatesForUsage(usage, candidates, options.projectContext)
-    const decision = chooseLibrary(usage, scopedCandidates, pluginsForUsage(usage, options.source.globalPlugins))
+    const pkg = owner ?? applicationPackage(usage, options.projectContext)
+    const scopedCandidates = pkg ? byPackage.get(pkg)! : candidates
+    const decision = chooseLibrary(usage, scopedCandidates, pluginsByApp.get(usage.applicationId))
 
     if (decision.kind === 'match') {
       const state = states.get(decision.candidate)!
       const matchedUsage = withMatchedOrigin(usage, decision.candidate, decision.origin)
       state.detected = true
       state.detectedUsageCount += 1
-      state.matched.push({
-        usage: matchedUsage,
-        contract: decision.contract,
-        contracts: decision.candidate.contracts
-      })
-      matches.push({
+      const match = {
         usage: matchedUsage,
         library: decision.candidate.library,
         contract: decision.contract,
         contracts: decision.candidate.contracts
-      })
+      }
+      state.matched.push(match)
+      matches.push(match)
       ownership.push({
         status: 'matched',
         package: decision.candidate.library.package,
@@ -176,24 +196,21 @@ export async function analyzeComponentLibraries(
   }
 }
 
-function candidatesForUsage(
-  usage: VueComponentUsage,
-  candidates: ContractCandidate[],
-  projectContext: ProjectContext | undefined
-): ContractCandidate[] {
-  if (!projectContext) return candidates
-  const targetPackage = projectContext.packages.find((item) => item.targetFiles.includes(usage.file))
-  const application = usage.applicationId
-    ? projectContext.applications.find((item) => item.id === usage.applicationId)
-    : undefined
-  const packageContext = targetPackage ?? (application
-    ? projectContext.packages.find((item) => item.root === application.packageRoot)
-    : undefined)
-  if (!packageContext) return candidates
-  const allowed = Object.values(packageContext.inventory.packages)
-  return candidates.filter((candidate) => allowed.some((identity) => (
-    isSamePackageIdentity(identity, candidate.library.package)
-  )))
+function collectLookupNames(usages: readonly VueComponentUsage[]) {
+  const names = new Set<string>()
+  for (const usage of usages) {
+    if (usage.origin?.kind === 'local-import') continue
+    if (usage.origin?.importedName) names.add(usage.origin.importedName)
+    names.add(usage.componentName)
+    names.add(usage.tag)
+  }
+  return names
+}
+
+function applicationPackage(usage: VueComponentUsage, projectContext: ProjectContext | undefined) {
+  if (!projectContext || !usage.applicationId) return undefined
+  const application = projectContext.applications.find(item => item.id === usage.applicationId)
+  return application ? projectContext.packages.find(item => item.root === application.packageRoot) : undefined
 }
 
 function isSamePackageIdentity(
@@ -204,18 +221,9 @@ function isSamePackageIdentity(
   return left.dependencyName === right.dependencyName && left.canonicalName === right.canonicalName
 }
 
-function pluginsForUsage(
-  usage: VueComponentUsage,
-  plugins: VueSourceUsageReport['globalPlugins']
-): VueSourceUsageReport['globalPlugins'] {
-  return usage.applicationId === undefined
-    ? plugins.filter((plugin) => plugin.applicationId === undefined)
-    : plugins.filter((plugin) => plugin.applicationId === usage.applicationId)
-}
-
-async function extractContracts(library: ComponentLibraryEvidence): Promise<ComponentContractMap> {
+async function extractContracts(library: ComponentLibraryEvidence, names?: ReadonlySet<string>): Promise<ComponentContractMap> {
   try {
-    return await extractComponentLibraryContracts(library)
+    return await extractComponentLibraryContracts(library, names)
   } catch (error) {
     return {
       components: new Map(),
@@ -257,70 +265,47 @@ function createCandidateState(candidate: ContractCandidate): CandidateState {
 function chooseLibrary(
   usage: VueComponentUsage,
   candidates: ContractCandidate[],
-  plugins: VueSourceUsageReport['globalPlugins']
+  plugins: ReadonlySet<string> | undefined
 ): MatchDecision {
-  if (usage.origin?.kind === 'local-import') {
-    return { kind: 'unmatched' }
-  }
-  if (usage.origin?.kind === 'direct-import' && usage.origin.package) {
-    const directCandidates = candidates.filter((candidate) => candidate.library.package.importRoots.includes(usage.origin!.package!.packageName))
-    if (directCandidates.length === 1) {
-      return candidateDecision(directCandidates[0]!, usage, 'direct-import')
+  if (usage.origin?.kind === 'local-import') return { kind: 'unmatched' }
+  const direct = usage.origin?.kind === 'direct-import' ? usage.origin.package : undefined
+  let selected: ContractCandidate | undefined
+  let contract: ComponentContract | undefined
+  let registered = false
+  let ties: ContractCandidate[] | undefined
+
+  for (const candidate of candidates) {
+    const roots = candidate.library.package.importRoots
+    if (direct && !roots.includes(direct.packageName)) continue
+    const found = findContract(usage, candidate)
+    // A direct import proves ownership even without a usable contract.
+    if (!direct && !found) continue
+    const preferred = !direct && !!plugins && roots.some(root => plugins.has(root))
+    if (registered && !preferred) continue
+    if (!selected || (preferred && !registered)) {
+      selected = candidate
+      contract = found
+      registered = preferred
+      ties = undefined
+    } else {
+      ties ??= [selected]
+      ties.push(candidate)
     }
-    if (directCandidates.length > 1) {
-      return { kind: 'ambiguous', candidates: directCandidates }
-    }
-    return { kind: 'unmatched' }
   }
 
-  const pluginCandidates = candidatesForComponentName(usage, candidates.filter((candidate) => (
-    plugins.some((plugin) => plugin.package.packageName && candidate.library.package.importRoots.includes(plugin.package.packageName))
-  )))
-  const named = pluginCandidates.length > 0 ? pluginCandidates : candidatesForComponentName(usage, candidates)
-  if (named.length === 1) {
-    return candidateDecision(named[0]!, usage, pluginCandidates.length > 0 ? 'registered-plugin' : 'unique-contract')
-  }
-  if (named.length > 1) {
-    return { kind: 'ambiguous', candidates: named }
-  }
-  return { kind: 'unmatched' }
+  if (!selected) return { kind: 'unmatched' }
+  if (ties) return { kind: 'ambiguous', candidates: ties }
+  if (!contract) return { kind: 'attributed-unmatched', candidate: selected, origin: 'direct-import' }
+  const origin = direct ? 'direct-import' : registered ? 'registered-plugin' : 'unique-contract'
+  return { kind: 'match', candidate: selected, contract, origin }
 }
 
-function candidateDecision(
-  candidate: ContractCandidate,
-  usage: VueComponentUsage,
-  origin: 'direct-import' | 'registered-plugin' | 'unique-contract'
-): MatchDecision {
-  const contract = findContract(usage, candidate)
-  return contract
-    ? { kind: 'match', candidate, contract, origin }
-    : origin === 'unique-contract'
-      ? { kind: 'unmatched' }
-      : { kind: 'attributed-unmatched', candidate, origin }
-}
-
-function candidatesForComponentName(
-  usage: VueComponentUsage,
-  candidates: ContractCandidate[]
-): ContractCandidate[] {
-  return candidates.filter((candidate) => findContract(usage, candidate))
-}
-
-function findContract(
-  usage: VueComponentUsage,
-  candidate: ContractCandidate
-): ComponentContract | undefined {
-  const names = [usage.origin?.importedName, usage.componentName, usage.tag]
-  for (const name of names) {
-    if (!name) {
-      continue
-    }
-    const contract = candidate.contracts.components.get(name)
-    if (contract) {
-      return contract
-    }
-  }
-  return undefined
+function findContract(usage: VueComponentUsage, candidate: ContractCandidate): ComponentContract | undefined {
+  const { components } = candidate.contracts
+  const imported = usage.origin?.importedName
+  return (imported ? components.get(imported) : undefined)
+    ?? (usage.componentName ? components.get(usage.componentName) : undefined)
+    ?? (usage.tag && usage.tag !== usage.componentName ? components.get(usage.tag) : undefined)
 }
 
 function withMatchedOrigin(
@@ -361,11 +346,8 @@ function toLibraryCoverage(
       ? [{ kind: 'component-contract', file: problem.path }]
       : []
   }))
-  const dimensions = aggregateDimensions(state.matched)
+  const { dimensions, checkedDimensionIncomplete } = aggregateDimensions(state.matched, vueVersions)
   const blocked = contracts.components.size === 0
-  const checkedDimensionIncomplete = state.matched.some(({ usage, contract, contracts }) => (
-    hasIncompleteCheckedDimension(usage, contract, contracts, vueVersions?.[usage.file])
-  ))
   const partial = state.ambiguous
     || state.unmatchedAfterAttribution
     || extractionProblems.length > 0
@@ -386,47 +368,43 @@ function toLibraryCoverage(
 }
 
 function aggregateDimensions(
-  matches: Array<{
-    usage: VueComponentUsage
-    contract: ComponentContract
-    contracts: ComponentContractMap
-  }>
-): ComponentLibraryCoverage['dimensions'] {
-  const contracts = matches.map((match) => match.contract)
-  return {
-    props: aggregateKnowledge(matches.map(getCheckedPropKnowledge)),
-    events: aggregateKnowledge(contracts.map((contract) => contract.events.knowledge)),
-    models: aggregateKnowledge(contracts.map((contract) => (
-      combineKnowledge(contract.props.knowledge, contract.events.knowledge)
-    ))),
-    slots: aggregateKnowledge(contracts.map((contract) => contract.slots.knowledge))
+  matches: readonly ComponentUsageContractMatch[],
+  vueVersions: AnalyzeComponentLibrariesOptions['vueVersions']
+) {
+  const index = new ContractNameIndex()
+  const dimensions: ComponentLibraryCoverage['dimensions'] = {
+    props: 'unknown', events: 'unknown', models: 'unknown', slots: 'unknown'
   }
-}
+  let checkedDimensionIncomplete = false
+  for (let i = 0; i < matches.length; i++) {
+    const { usage, contract, contracts } = matches[i]!
+    const events = contract.events.knowledge
+    const slots = contract.slots.knowledge
+    const models = combineKnowledge(contract.props.knowledge, events)
+    let props = contract.props.knowledge
+    if (props === 'known') {
+      for (const prop of usage.props) {
+        if (classifyComponentPropSupport(contract, prop.name, contracts, undefined, index) === 'unknown') {
+          props = 'partial'
+          break
+        }
+      }
+    }
+    dimensions.props = i ? combineKnowledge(dimensions.props, props) : props
+    dimensions.events = i ? combineKnowledge(dimensions.events, events) : events
+    dimensions.models = i ? combineKnowledge(dimensions.models, models) : models
+    dimensions.slots = i ? combineKnowledge(dimensions.slots, slots) : slots
 
-function getCheckedPropKnowledge(
-  match: {
-    usage: VueComponentUsage
-    contract: ComponentContract
-    contracts: ComponentContractMap
+    if (checkedDimensionIncomplete) continue
+    checkedDimensionIncomplete = (usage.props.length > 0 && props !== 'known')
+      || (usage.slots.length > 0 && slots !== 'known')
+      || (usage.models.length > 0 && models !== 'known')
+    if (!checkedDimensionIncomplete && events !== 'known' && usage.events.length) {
+      const major = resolveVueVersion(vueVersions?.[usage.file])?.major
+      checkedDimensionIncomplete = usage.events.some(event => isComponentEventListener(event, major))
+    }
   }
-): ContractKnowledge {
-  if (match.contract.props.knowledge !== 'known') {
-    return match.contract.props.knowledge
-  }
-
-  return match.usage.props.some((prop) => (
-    classifyComponentPropSupport(match.contract, prop.name, match.contracts) === 'unknown'
-  )) ? 'partial' : 'known'
-}
-
-function aggregateKnowledge(values: ContractKnowledge[]): ContractKnowledge {
-  if (values.length === 0 || values.every((value) => value === 'unknown')) {
-    return 'unknown'
-  }
-  if (values.every((value) => value === 'known')) {
-    return 'known'
-  }
-  return 'partial'
+  return { dimensions, checkedDimensionIncomplete }
 }
 
 function combineKnowledge(first: ContractKnowledge, second: ContractKnowledge): ContractKnowledge {
@@ -437,22 +415,6 @@ function combineKnowledge(first: ContractKnowledge, second: ContractKnowledge): 
     return 'unknown'
   }
   return 'partial'
-}
-
-function hasIncompleteCheckedDimension(
-  usage: VueComponentUsage,
-  contract: ComponentContract,
-  contracts: ComponentContractMap,
-  vueVersion: string | undefined
-): boolean {
-  const vueMajor = resolveVueVersion(vueVersion)?.major
-  return (usage.props.length > 0 && getCheckedPropKnowledge({ usage, contract, contracts }) !== 'known')
-    || (usage.events.some(event => isComponentEventListener(event, vueMajor)) && contract.events.knowledge !== 'known')
-    || (usage.slots.length > 0 && contract.slots.knowledge !== 'known')
-    || (usage.models.length > 0 && combineKnowledge(
-      contract.props.knowledge,
-      contract.events.knowledge
-    ) !== 'known')
 }
 
 function createUnavailableContractsProblem(

@@ -1,6 +1,6 @@
 import type { DoctorRuleCheck, DoctorRulePack, DoctorRulePackReport } from './rule-packs.js'
 import type { DoctorDiagnosticDomain, DoctorDomainCoverage } from './domains.js'
-import type { SourceDiscoveryIssue } from '@daguanren21/vue-doctor-source'
+import type { SourceBlockKind, SourceDiscoveryIssue } from './source-contracts.js'
 
 export type DiagnosticSeverity = 'info' | 'warning' | 'error'
 
@@ -86,8 +86,6 @@ export interface SourceCoverageFailure {
   block: SourceBlockKind | 'document'
   message: string
 }
-
-export type SourceBlockKind = 'template' | 'script' | 'script-setup'
 
 export interface DoctorCoverage {
   status: CoverageStatus

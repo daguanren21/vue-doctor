@@ -33,6 +33,7 @@ interface VueBindingContext {
   facts: ScriptBindingFacts
   scriptSetup: boolean
   autoImports: readonly VueAutoImportBinding[]
+  calls: Map<Node, string>
 }
 
 const COMPILER_MACROS = new Set([
@@ -51,41 +52,45 @@ const parentNodes = new WeakMap<object, Node>()
 export function registerVueBindingContext(
   program: Node,
   source: string,
-  autoImports: readonly VueAutoImportBinding[] = []
-): void {
+  autoImports: readonly VueAutoImportBinding[] = [],
+  facts = collectScriptBindingFacts(program)
+): Node[] {
   const context: VueBindingContext = {
-    facts: collectScriptBindingFacts(program),
+    facts,
     scriptSetup: isScriptSetupProgram(program, source),
-    autoImports
+    autoImports,
+    calls: new Map()
   }
+  const order: Node[] = []
   walk(program, (node, parent) => {
+    order.push(node)
     bindingContexts.set(node, context)
     if (parent) parentNodes.set(node, parent)
+    if (node.type === 'CallExpression' && node.callee) {
+      const api = resolveVueCallee(node.callee, context)
+      if (api) context.calls.set(node, api)
+    }
   })
+  return order
 }
 
 export function vueCallName(node: Node | undefined): string | undefined {
   if (node?.type !== 'CallExpression') return undefined
-  const callee = node.callee
-  const context = callee && bindingContexts.get(callee)
-  if (!callee || !context) return undefined
+  return bindingContexts.get(node)?.calls.get(node)
+}
 
+function resolveVueCallee(callee: Node, context: VueBindingContext): string | undefined {
   if (callee.type === 'Identifier' && callee.name) {
     if (COMPILER_MACROS.has(callee.name)) {
       return context.scriptSetup && isUnboundIdentifier(context.facts, callee)
         ? callee.name
         : undefined
     }
-    const imported = resolveImportedBinding(context.facts, callee)
-    if (imported?.source === 'vue' && imported.imported && imported.imported !== '*') {
-      return imported.imported
-    }
-    if (
-      isUnboundIdentifier(context.facts, callee)
-    ) {
-      return context.autoImports.find((binding) => binding.local === callee.name)?.imported
-    }
-    return undefined
+    const binding = resolveLexicalBinding(context.facts, callee)
+    if (!binding) return context.autoImports.find(item => item.local === callee.name)?.imported
+    return binding.kind === 'import' && binding.source === 'vue' && binding.imported !== '*'
+      ? binding.imported
+      : undefined
   }
 
   if (
@@ -195,18 +200,10 @@ export function programContainsVueCall(node: Node, names: ReadonlySet<string>): 
   )))) {
     return true
   }
-  let root = node
-  let parent = parentNodes.get(root)
-  while (parent) {
-    root = parent
-    parent = parentNodes.get(root)
+  if (context) {
+    for (const name of context.calls.values()) if (names.has(name)) return true
   }
-  let found = false
-  walk(root, (candidate) => {
-    const name = vueCallName(candidate)
-    if (name && names.has(name)) found = true
-  })
-  return found
+  return false
 }
 
 function isScriptSetupProgram(program: Node, source: string): boolean {
@@ -254,8 +251,9 @@ function isIdentifierValueReference(node: Node): boolean {
 
 function walk(node: Node, visit: (node: Node, parent?: Node) => void, parent?: Node): void {
   visit(node, parent)
-  for (const [key, value] of Object.entries(node)) {
-    if (key === 'parent' || key === 'loc' || key === 'range') continue
+  for (const key in node) {
+    if (key === 'parent' || key === 'loc' || key === 'range' || key === 'tokens' || key === 'comments' || !Object.hasOwn(node, key)) continue
+    const value = node[key]
     if (Array.isArray(value)) {
       for (const child of value) {
         if (isNode(child)) walk(child, visit, node)

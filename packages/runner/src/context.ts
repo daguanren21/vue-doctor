@@ -1,4 +1,4 @@
-import { createProjectInventory } from '@daguanren21/vue-doctor-core'
+import { createProjectInventory, isVueDoctorCacheDisabled } from '@daguanren21/vue-doctor-core'
 import type {
   ProjectApplicationContext,
   ProjectContext,
@@ -16,12 +16,16 @@ import {
   type SourceModuleContext,
   type TargetFiles,
   type VueGlobalPluginUsage,
+  type VueScriptHandoff,
   type VueSourceUsageReport
 } from '@daguanren21/vue-doctor-source'
 import { access, readFile, readdir, realpath, stat } from 'node:fs/promises'
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import pMap from 'p-map'
 import { escapePath, glob } from 'tinyglobby'
-import { isFrameworkComponentUsage } from './framework-components.js'
+import { indexTargetPackages, isFrameworkComponentUsage } from './framework-components.js'
+import { createSourceCacheWriter, readSourceCache, sourceKeyFor } from './source-analysis.js'
+import { generationSnapshot, parallelLimits, type DoctorSourceWorkspace, type EntryWorkload, type TargetReads } from './source-workspace.js'
 
 const moduleExtensions = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.vue'] as const
 const ignoredDirectories = new Set([
@@ -30,8 +34,13 @@ const ignoredDirectories = new Set([
 
 export interface BuildProjectContextOptions {
   root: string
+  rootInventory?: ProjectInventory
+  fuseVue?: boolean
   targetFiles: TargetFiles
   includePackages?: readonly string[]
+  workspace?: DoctorSourceWorkspace
+  targetReads?: TargetReads
+  scriptHandoff?: VueScriptHandoff
 }
 
 export interface BuiltProjectContext {
@@ -62,6 +71,25 @@ interface EntryCandidate {
   trusted: boolean
 }
 
+interface DirectoryIndex {
+  regularFiles: Set<string>
+  names: Map<string, Set<string>>
+}
+
+/** Resolution evidence is scoped to one package in one build, never to the session. */
+interface EntryLookup {
+  modules: Map<string, SourceModuleContext>
+  physicalRoot?: string
+  workload?: EntryWorkload
+  targets?: Set<string>
+  targetReads?: TargetReads
+  index: DirectoryIndex
+  resolutions: Map<string, string | undefined>
+  checkedDirectories: Set<string>
+  workspace?: DoctorSourceWorkspace
+  scriptHandoff?: VueScriptHandoff
+}
+
 export async function buildProjectContext(options: BuildProjectContextOptions): Promise<BuiltProjectContext> {
   const root = resolve(options.root)
   const issues: ProjectContextIssue[] = []
@@ -71,10 +99,9 @@ export async function buildProjectContext(options: BuildProjectContextOptions): 
   for (const [packageRoot, targets] of [...groupedTargets].sort(([left], [right]) => compareText(left, right))) {
     let inventory: ProjectInventory
     try {
-      inventory = await createProjectInventory({
-        root: packageRoot,
-        includePackages: [...(options.includePackages ?? [])]
-      })
+      inventory = options.rootInventory?.root === packageRoot
+        ? options.rootInventory
+        : await createProjectInventory({ root: packageRoot, includePackages: [...(options.includePackages ?? [])] })
     } catch (error) {
       inventory = { root: packageRoot, packages: {} }
       issues.push({
@@ -95,8 +122,17 @@ export async function buildProjectContext(options: BuildProjectContextOptions): 
   for (const group of groups) {
     const vueVersion = group.inventory.vue?.installedVersion ?? group.inventory.vue?.declaredVersion
     for (const target of group.targets) vueVersions[target] = vueVersion
-    const candidates = await discoverEntryCandidates(group.root, issues, group.targets)
-    const graph = await readEntryGraph(group, candidates, issues)
+    const index: DirectoryIndex = { regularFiles: new Set(), names: new Map() }
+    const candidates = await discoverEntryCandidates(group.root, issues, group.targets, index)
+    const writer = options.fuseVue && options.targetReads && !isVueDoctorCacheDisabled()
+      ? createSourceCacheWriter(undefined, 'graph')
+      : undefined
+    let graph: EntryGraph
+    try {
+      graph = await readEntryGraph(group, candidates, issues, options, index, writer)
+    } finally {
+      await writer?.finish()
+    }
     for (const file of graph.files) files.add(file)
     const packageApplications = materializeApplications(root, group, graph, issues)
     applications.push(...packageApplications)
@@ -131,7 +167,8 @@ export async function buildProjectContext(options: BuildProjectContextOptions): 
 /** Attach app identity without widening the diagnostic target set. */
 export function contextualizeSourceUsage(
   built: BuiltProjectContext,
-  source: VueSourceUsageReport
+  source: VueSourceUsageReport,
+  owners = indexTargetPackages(built.projectContext)
 ): VueSourceUsageReport {
   const components = source.components.map((usage) => {
     const applicationId = built.applicationIds[usage.file]
@@ -139,7 +176,7 @@ export function contextualizeSourceUsage(
   })
   const relevantUnownedFiles = [...new Set(components
     .filter((usage) => usage.origin === undefined && usage.applicationId === undefined
-      && !isFrameworkComponentUsage(usage, built.projectContext))
+      && !isFrameworkComponentUsage(usage, owners.get(usage.file)))
     .map((usage) => usage.file))]
   const ownershipIssues = relevantUnownedFiles.map((file): ProjectContextIssue => {
     const roots = built.projectContext.applications.filter((application) => application.rootComponentFiles.includes(file))
@@ -172,9 +209,22 @@ export function contextualizeSourceUsage(
 }
 
 async function groupTargetsByPackage(root: string, targets: readonly string[]): Promise<Map<string, string[]>> {
+  // Package boundaries can change between runs. Share ancestor probes only within this discovery.
+  const owners = new Map<string, Promise<string>>()
+  function owner(directory: string): Promise<string> {
+    const known = owners.get(directory)
+    if (known) return known
+    if (directory === root || !isInside(root, directory)) return Promise.resolve(root)
+    const pending = exists(join(directory, 'package.json')).then(found => found ? directory : owner(dirname(directory)))
+    owners.set(directory, pending)
+    return pending
+  }
+  const directories = [...new Set(targets.map(target => dirname(target)))]
+  const roots = await pMap(directories, owner, { concurrency: 32 })
+  const byDirectory = new Map(directories.map((dir, index) => [dir, roots[index]!]))
   const groups = new Map<string, string[]>()
   for (const target of targets) {
-    const packageRoot = await findConsumingPackageRoot(root, target)
+    const packageRoot = byDirectory.get(dirname(target))!
     const existing = groups.get(packageRoot)
     if (existing) existing.push(target)
     else groups.set(packageRoot, [target])
@@ -182,32 +232,24 @@ async function groupTargetsByPackage(root: string, targets: readonly string[]): 
   return groups
 }
 
-async function findConsumingPackageRoot(root: string, file: string): Promise<string> {
-  let current = dirname(file)
-  while (isInside(root, current)) {
-    if (await exists(join(current, 'package.json'))) return current
-    if (current === root) break
-    current = dirname(current)
-  }
-  return root
-}
-
 async function discoverEntryCandidates(
   packageRoot: string,
   issues: ProjectContextIssue[],
-  targets: readonly string[]
+  targets: readonly string[],
+  index: DirectoryIndex
 ): Promise<EntryCandidate[]> {
   const candidates = new Map<string, boolean>()
   const addCandidate = (file: string, trusted: boolean) => {
     candidates.set(file, Boolean(candidates.get(file)) || trusted)
   }
   const htmlFiles: string[] = []
+  const directories = [packageRoot]
   const visit = async (directory: string): Promise<void> => {
-    if (directory !== packageRoot && await exists(join(directory, 'package.json'))) return
     let entries
     try {
       entries = await readdir(directory, { withFileTypes: true })
     } catch (error) {
+      if (directory !== packageRoot && await exists(join(directory, 'package.json'))) return
       issues.push({
         code: 'entry-discovery-failed',
         file: directory,
@@ -215,11 +257,15 @@ async function discoverEntryCandidates(
       })
       return
     }
-    for (const entry of entries.sort((left, right) => compareText(left.name, right.name))) {
+    const names = new Set(entries.map(entry => entry.name.normalize('NFC').toLowerCase()))
+    if (directory !== packageRoot && names.has('package.json') && await exists(join(directory, 'package.json'))) return
+    index.names.set(directory, names)
+    for (const entry of entries) {
       const path = join(directory, entry.name)
       if (entry.isDirectory()) {
-        if (!ignoredDirectories.has(entry.name) && !entry.name.startsWith('.')) await visit(path)
+        if (!ignoredDirectories.has(entry.name) && !entry.name.startsWith('.')) directories.push(path)
       } else if (entry.isFile() || entry.isSymbolicLink()) {
+        if (entry.isFile()) index.regularFiles.add(path)
         if (/^main\.(?:[cm]?[jt]sx?)$/i.test(entry.name)) {
           const parent = dirname(path)
           addCandidate(path, parent === packageRoot || parent === join(packageRoot, 'src'))
@@ -228,7 +274,11 @@ async function discoverEntryCandidates(
       }
     }
   }
-  await visit(packageRoot)
+  for (let cursor = 0; cursor < directories.length;) {
+    const batch = directories.slice(cursor, cursor + 32)
+    cursor += batch.length
+    await Promise.all(batch.map(visit))
+  }
 
   for (const conventional of [
     ...moduleExtensions.flatMap((extension) => [
@@ -282,7 +332,10 @@ async function discoverEntryCandidates(
 async function readEntryGraph(
   group: PackageGroup,
   candidates: readonly EntryCandidate[],
-  issues: ProjectContextIssue[]
+  issues: ProjectContextIssue[],
+  { workspace, scriptHandoff, targetReads, fuseVue }: BuildProjectContextOptions,
+  index: DirectoryIndex,
+  writer?: ReturnType<typeof createSourceCacheWriter>
 ): Promise<EntryGraph> {
   let aliases: ProjectAlias[] = []
   try {
@@ -302,16 +355,34 @@ async function readEntryGraph(
     resolvedImports: new Map(),
     constructorPlugins: new Map()
   }
+  const limits = parallelLimits()
+  const lookup: EntryLookup = {
+    modules: new Map(), resolutions: new Map(), checkedDirectories: new Set(), workspace, scriptHandoff, index,
+    physicalRoot: candidates.length ? await realpath(group.root).catch(() => undefined) : undefined,
+    targets: targetReads && candidates.length ? new Set(group.targets) : undefined,
+    targetReads,
+    workload: group.targets.length >= limits.files ? {
+      pendingBytes: 0, minBytes: limits.bytes, access: generationSnapshot,
+      ...(fuseVue ? { vue: {
+        vueVersion: group.inventory.vue?.installedVersion ?? group.inventory.vue?.declaredVersion,
+        readSourceCache, sourceKeyFor, writer
+      } } : {})
+    } : undefined
+  }
+  // Discovery descended only through directories without nested manifests.
+  // A different physical path (including symlinks) still needs its own proof.
+  for (const directory of index.names.keys()) lookup.checkedDirectories.add(`${group.root}\0${directory}`)
   for (const candidate of candidates) {
     const candidateIssues: ProjectContextIssue[] = []
-    const candidateGraph = await readEntryCandidateGraph(group, candidate.file, candidateIssues, aliases)
+    const candidateGraph = await readEntryCandidateGraph(group, candidate.file, candidateIssues, aliases, lookup)
     const relevant = candidate.trusted
       || candidateGraph.applications.length > 0
       || group.targets.some((target) => candidateGraph.files.has(target))
     if (!relevant) continue
     for (const file of candidateGraph.files) graph.files.add(file)
     for (const [file, imports] of candidateGraph.adjacency) {
-      graph.adjacency.set(file, [...new Set([...(graph.adjacency.get(file) ?? []), ...imports])].sort(compareText))
+      const previous = graph.adjacency.get(file)
+      graph.adjacency.set(file, previous ? [...new Set([...previous, ...imports])].sort(compareText) : imports)
     }
     graph.applications.push(...candidateGraph.applications)
     for (const [file, imports] of candidateGraph.resolvedImports) graph.resolvedImports.set(file, imports)
@@ -326,8 +397,10 @@ async function readEntryCandidateGraph(
   group: PackageGroup,
   candidate: string,
   issues: ProjectContextIssue[],
-  aliases: readonly ProjectAlias[]
+  aliases: readonly ProjectAlias[],
+  lookup: EntryLookup
 ): Promise<EntryGraph> {
+  const { modules, workspace } = lookup
   const files = new Set<string>()
   const adjacency = new Map<string, string[]>()
   const eagerAdjacency = new Map<string, string[]>()
@@ -335,27 +408,66 @@ async function readEntryCandidateGraph(
   const resolvedSpecifiers = new Map<string, Map<string, string>>()
   const constructorPlugins = new Map<string, NonNullable<SourceModuleContext['vueConstructorPlugins']>>()
   const pending = [candidate]
+  const scheduled = new Set(pending)
+  function schedule(file: string) {
+    if (scheduled.has(file)) return
+    scheduled.add(file)
+    pending.push(file)
+  }
   const vueImportRoots = group.inventory.vue?.importRoots ?? ['vue']
+  const { physicalRoot } = lookup
 
-  while (pending.length > 0) {
-    const file = pending.shift()!
-    if (files.has(file)) continue
-    if (!await isSafeProjectPath(group.root, file)) {
-      issues.push({
-        code: 'entry-discovery-failed',
-        file,
-        message: 'Entry candidate resolves outside its consuming package.'
-      })
+  // Validate each physical path before reading. Resolve a bounded frontier concurrently,
+  // then consume it in BFS order so application and plugin precedence stays deterministic.
+  const load = async (file: string) => {
+    if (!physicalRoot || !await isSafeProjectPath(group.root, file, lookup.checkedDirectories, physicalRoot)) {
+      return { code: 'entry-discovery-failed' as const, file, message: 'Entry candidate resolves outside its consuming package.' }
+    }
+    const existing = modules.get(file)
+    if (existing) return existing
+    try {
+      if (workspace && lookup.targetReads && lookup.targets?.has(file)) {
+        // Keep the logical path, hash and UTF-8 status together. A failed read
+        // must also be seen by the diagnostic pass, not retried mid-snapshot.
+        let read = lookup.targetReads.get(file)
+        if (!read) {
+          read = workspace.read(file)
+          lookup.targetReads.set(file, read)
+        }
+        const fact = await read
+        const context = await workspace.analyzeEntry(file, fact, vueImportRoots, lookup.scriptHandoff, lookup.workload)
+        // Source scanning uses the default Vue root and needs detailed parser
+        // errors. Alias-aware and failed parses must take the normal path.
+        if (!file.endsWith('.vue') && !file.endsWith('.tsx') && !context.errors.length
+          && vueImportRoots.length === 1 && vueImportRoots[0] === 'vue') {
+          fact.scriptContext = context
+        }
+        return context
+      }
+      const source = await readFile(file, 'utf8')
+      return workspace
+        ? await workspace.analyzeEntry(file, source, vueImportRoots, lookup.scriptHandoff, lookup.workload)
+        : analyzeProjectModuleContext(file, source, { vueImportRoots })
+    } catch (error) {
+      return { code: 'entry-parse-failed' as const, file, message: `Entry module could not be read: ${errorMessage(error)}` }
+    }
+  }
+
+  // Refill as each ordered result is consumed instead of waiting for the
+  // slowest parse in every wave. Only the consumer mutates graph state.
+  const frontier: ReturnType<typeof load>[] = []
+  let next = 0
+  for (let cursor = 0; cursor < pending.length; cursor++) {
+    while (next < pending.length && frontier.length < 32) frontier.push(load(pending[next++]!))
+    const context = await frontier.shift()!
+    const file = pending[cursor]!
+    if ('code' in context) {
+      if (context.code === 'entry-parse-failed') files.add(file)
+      issues.push(context)
       continue
     }
     files.add(file)
-    let context: SourceModuleContext
-    try {
-      context = analyzeProjectModuleContext(file, await readFile(file, 'utf8'), { vueImportRoots })
-    } catch (error) {
-      issues.push({ code: 'entry-parse-failed', file, message: `Entry module could not be read: ${errorMessage(error)}` })
-      continue
-    }
+    modules.set(file, context)
     for (const error of context.errors) {
       issues.push({ code: 'entry-parse-failed', file, message: `Entry module could not be parsed: ${error}` })
     }
@@ -363,10 +475,12 @@ async function readEntryCandidateGraph(
       issues.push({ code: 'entry-import-unresolved', file, message })
     }
     applications.push(...context.applications)
-    constructorPlugins.set(file, context.vueConstructorPlugins ?? [])
-    const importsBySpecifier = new Map<string, string>()
-    resolvedSpecifiers.set(file, importsBySpecifier)
-    const eagerImports = new Set(context.eagerImports ?? [])
+    if (context.vueConstructorPlugins?.length) constructorPlugins.set(file, context.vueConstructorPlugins)
+    if (!context.imports.length && !context.globImports?.length) continue
+    // Only app declarations resolve a root component by its original specifier.
+    const importsBySpecifier = context.applications.length ? new Map<string, string>() : undefined
+    if (importsBySpecifier) resolvedSpecifiers.set(file, importsBySpecifier)
+    const eagerImports = context.eagerImports?.length ? new Set(context.eagerImports) : undefined
     const resolvedEagerImports: string[] = []
     const resolvedImports: string[] = []
     for (const specifier of context.imports) {
@@ -384,11 +498,11 @@ async function readEntryCandidateGraph(
       let resolved: string | undefined
       if (aliasTargets !== undefined) {
         for (const target of aliasTargets) {
-          resolved = await resolveModuleBase(target, group.root)
+          resolved = await resolveModuleBase(target, group.root, lookup)
           if (resolved) break
         }
       } else {
-        resolved = await resolveModuleSpecifier(file, specifier, group.root)
+        resolved = await resolveModuleSpecifier(file, specifier, group.root, lookup)
       }
       if (!resolved) {
         issues.push({
@@ -399,24 +513,28 @@ async function readEntryCandidateGraph(
         continue
       }
       resolvedImports.push(resolved)
-      importsBySpecifier.set(specifier, resolved)
-      if (eagerImports.has(specifier)) resolvedEagerImports.push(resolved)
-      if (!files.has(resolved)) pending.push(resolved)
+      importsBySpecifier?.set(specifier, resolved)
+      if (eagerImports?.has(specifier)) resolvedEagerImports.push(resolved)
+      schedule(resolved)
     }
     for (const globImport of context.globImports ?? []) {
       try {
-        const matches = await resolveGlobImport(file, globImport, group.root, aliases)
+        const matches = await resolveGlobImport(file, globImport, group.root, aliases, lookup)
         for (const resolved of matches) {
           resolvedImports.push(resolved)
           if (globImport.eager) resolvedEagerImports.push(resolved)
-          if (!files.has(resolved)) pending.push(resolved)
+          schedule(resolved)
         }
       } catch (error) {
         issues.push({ code: 'entry-import-unresolved', file, message: errorMessage(error) })
       }
     }
-    adjacency.set(file, [...new Set(resolvedImports)].sort(compareText))
-    eagerAdjacency.set(file, [...new Set(resolvedEagerImports)].sort(compareText))
+    if (resolvedImports.length) adjacency.set(file, [...new Set(resolvedImports)].sort(compareText))
+    if (resolvedEagerImports.length) {
+      eagerAdjacency.set(file, resolvedEagerImports.length === resolvedImports.length
+        ? adjacency.get(file)!
+        : [...new Set(resolvedEagerImports)].sort(compareText))
+    }
   }
 
   return { files, adjacency, eagerAdjacency, applications, resolvedImports: resolvedSpecifiers, constructorPlugins }
@@ -442,10 +560,9 @@ function materializeApplications(
         message: `Vue root component ${fact.rootComponentImport} could not be associated with the entry graph.`
       })
     }
-    const entryReachable = collectReachable(fact.file, graph.adjacency)
     const reachableFiles = rootComponent && fact.framework !== 'vue2.7'
       ? [...collectReachable(rootComponent, graph.adjacency), fact.file]
-      : [...entryReachable]
+      : collectReachable(fact.file, graph.adjacency)
     const constructorPlugins = fact.framework === 'vue2.7' && fact.vueConstructorImport
       ? [...collectReachable(fact.file, graph.eagerAdjacency)].flatMap((file) => (graph.constructorPlugins.get(file) ?? [])
         .filter((registration) => registration.constructorImport === fact.vueConstructorImport)
@@ -476,15 +593,15 @@ function assignApplicationsToTargets(
   applications: readonly ProjectApplicationContext[],
   applicationIds: Record<string, string | undefined>
 ): void {
+  const roots = new Map<string, string | undefined>()
+  const reachable = new Map<string, string | undefined>()
+  for (const app of applications) {
+    for (const file of app.rootComponentFiles) roots.set(file, roots.has(file) ? undefined : app.id)
+    for (const file of app.reachableFiles) reachable.set(file, reachable.has(file) ? undefined : app.id)
+  }
   for (const target of targets) {
-    applicationIds[target] = undefined
-    const roots = applications.filter((application) => application.rootComponentFiles.includes(target))
-    const candidates = roots.length > 0
-      ? roots
-      : applications.filter((application) => application.reachableFiles.includes(target))
-    if (candidates.length === 1) {
-      applicationIds[target] = candidates[0]!.id
-    }
+    // Multiple explicit roots are ambiguous, not a reason to fall back to a reachable app.
+    applicationIds[target] = roots.has(target) ? roots.get(target) : reachable.get(target)
   }
 }
 
@@ -504,7 +621,8 @@ async function resolveGlobImport(
   importer: string,
   globImport: SourceGlobImport,
   packageRoot: string,
-  aliases: readonly ProjectAlias[]
+  aliases: readonly ProjectAlias[],
+  lookup: EntryLookup
 ): Promise<string[]> {
   const patterns: string[] = []
   for (const raw of globImport.patterns) {
@@ -550,30 +668,63 @@ async function resolveGlobImport(
   const resolved: string[] = []
   for (const file of matches.sort(compareText)) {
     if (unsupportedContextExtension(file) || /\.d\.[cm]?ts$/.test(file)) continue
-    if (!await isSafeProjectPath(packageRoot, file)) continue
+    if (!await isSafeProjectPath(packageRoot, file, lookup.checkedDirectories, lookup.physicalRoot)) continue
     resolved.push(file)
   }
   return resolved
 }
 
-async function resolveModuleSpecifier(fromFile: string, rawSpecifier: string, packageRoot: string): Promise<string | undefined> {
+async function resolveModuleSpecifier(
+  fromFile: string,
+  rawSpecifier: string,
+  packageRoot: string,
+  lookup?: EntryLookup
+): Promise<string | undefined> {
   const specifier = stripQuery(rawSpecifier)
   const base = isAbsolute(specifier)
     ? specifier.startsWith('/') && !specifier.startsWith(packageRoot)
       ? resolve(packageRoot, `.${specifier}`)
       : specifier
     : resolve(dirname(fromFile), specifier)
-  return resolveModuleBase(base, packageRoot)
+  return resolveModuleBase(base, packageRoot, lookup)
 }
 
-async function resolveModuleBase(base: string, packageRoot: string): Promise<string | undefined> {
+function* moduleCandidates(base: string) {
+  yield base
+  if (extname(base)) return
+  for (const extension of moduleExtensions) yield `${base}${extension}`
+  for (const extension of moduleExtensions) yield join(base, `index${extension}`)
+}
+
+async function resolveModuleBase(
+  base: string,
+  packageRoot: string,
+  lookup?: EntryLookup
+): Promise<string | undefined> {
+  const resolutions = lookup?.resolutions
+  if (resolutions?.has(base)) return resolutions.get(base)
   if (!isInside(packageRoot, base)) return undefined
-  const candidates = extname(base)
-    ? [base]
-    : [base, ...moduleExtensions.map((extension) => `${base}${extension}`), ...moduleExtensions.map((extension) => join(base, `index${extension}`))]
-  for (const candidate of candidates) {
-    if (await isFile(candidate) && await isSafeProjectPath(packageRoot, candidate)) return candidate
+  for (const candidate of moduleCandidates(base)) {
+    // Discovery visited only real directories within this package, excluding nested packages.
+    // Symlinks and undiscovered paths still need full resolution. All reads recheck realpath.
+    if (lookup?.index.regularFiles.has(candidate)) {
+      lookup.resolutions.set(base, candidate)
+      return candidate
+    }
+    // A listing proves absence only in a directory actually visited in this
+    // build. Case/Unicode variants and symlinks still go through the OS.
+    if (lookup) {
+      if (lookup.index.names.has(candidate)) continue
+      const parent = dirname(candidate)
+      const names = lookup.index.names.get(parent)
+      if (names && !names.has(basename(candidate).normalize('NFC').toLowerCase())) continue
+    }
+    if (await isFile(candidate) && await isSafeProjectPath(packageRoot, candidate, lookup?.checkedDirectories, lookup?.physicalRoot)) {
+      resolutions?.set(base, candidate)
+      return candidate
+    }
   }
+  resolutions?.set(base, undefined)
   return undefined
 }
 
@@ -618,18 +769,25 @@ async function isFile(path: string): Promise<boolean> {
   }
 }
 
-async function isSafeProjectPath(root: string, candidate: string): Promise<boolean> {
+async function isSafeProjectPath(
+  root: string, candidate: string, checkedDirectories?: Set<string>, resolvedRoot?: string
+): Promise<boolean> {
   if (!isInside(root, candidate)) return false
   try {
-    const [physicalRoot, physicalCandidate] = await Promise.all([realpath(root), realpath(candidate)])
-    if (!isInside(physicalRoot, physicalCandidate)) return false
+    const physicalRoot = resolvedRoot ?? await realpath(root)
+    const physicalCandidate = await realpath(candidate)
+    const samePath = root === physicalRoot && candidate === physicalCandidate
+    if (!samePath && !isInside(physicalRoot, physicalCandidate)) return false
     for (const [boundary, file] of [[root, candidate], [physicalRoot, physicalCandidate]] as const) {
       if (relative(boundary, file).split(sep).includes('node_modules')) return false
-      let directory = dirname(file)
-      while (directory !== boundary && isInside(boundary, directory)) {
+      const parent = dirname(file)
+      let directory = parent
+      while (directory !== boundary && !checkedDirectories?.has(`${boundary}\0${directory}`) && isInside(boundary, directory)) {
         if (await exists(join(directory, 'package.json'))) return false
         directory = dirname(directory)
       }
+      checkedDirectories?.add(`${boundary}\0${parent}`)
+      if (samePath) break
     }
     return true
   } catch {

@@ -15,6 +15,10 @@
       "types": "./dist/index.d.mts",
       "import": "./dist/index.mjs"
     },
+    "./report-policy": {
+      "types": "./dist/report-policy.d.mts",
+      "import": "./dist/report-policy.mjs"
+    },
     "./source-worker": {
       "types": "./dist/source-worker.d.mts",
       "import": "./dist/source-worker.mjs"
@@ -32,7 +36,7 @@
     "tinyglobby": "0.2.17"
   },
   "scripts": {
-    "build": "tsdown src/index.ts src/source-worker.ts --format esm --dts",
+    "build": "tsdown src/index.ts src/source-worker.ts src/report-policy.ts --format esm --dts",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   }
 }

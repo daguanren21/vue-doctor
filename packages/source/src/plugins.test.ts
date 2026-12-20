@@ -580,6 +580,48 @@ if (enabled) OtherVue.use(Ui)
     expect(result.vueConstructorPlugins).toHaveLength(1)
   })
 
+  test('keeps module evidence without a runtime Vue receiver', () => {
+    const result = analyzeProjectModuleContext('/fixture/features.ts', `
+import type Vue from 'vue'
+import { type createApp, ref as createSSRApp } from 'vue'
+import Ui from 'fixture-ui'
+export { start } from './start'
+const load = () => import('./lazy')
+const pages = import.meta.glob('./pages/*.vue')
+const other = require('./other')
+createSSRApp({}).use(Ui)
+import(path)
+`)
+    expect(result.errors).toEqual([])
+    expect(result.applications).toEqual([])
+    expect(result.vueConstructorPlugins).toEqual([])
+    expect(result.eagerImports).toEqual(['./start', 'fixture-ui', 'vue'])
+    expect(result.imports).toEqual(['./lazy', './other', './start', 'fixture-ui', 'vue'])
+    expect(result.globImports).toEqual([{ patterns: ['./pages/*.vue'], eager: false }])
+    expect(result.unresolvedImports).toEqual(['Dynamic import specifier is not a static string.'])
+  })
+
+  test.each([
+    [`import { type Component, 'createApp' as boot } from 'runtime-vue'`, 'boot'],
+    [`import * as Runtime from 'runtime-vue'`, 'Runtime.createSSRApp']
+  ])('preserves typed factory aliases under a custom runtime root: %s', (declaration, factory) => {
+    const result = analyzeProjectModuleContext('/fixture/main.ts', `
+${declaration}
+import Root from './Root.vue'
+import Ui from 'fixture-ui'
+type Factory = typeof ${factory}
+const app = (${factory} as Factory)(Root)
+function replace(app: unknown) { mutate(app) }
+app.use(Ui)
+`, { vueImportRoots: ['runtime-vue'] })
+    expect(result.errors).toEqual([])
+    expect(result.applications).toEqual([expect.objectContaining({
+      appLocalName: 'app',
+      rootComponentImport: './Root.vue',
+      plugins: [expect.objectContaining({ localName: 'Ui' })]
+    })])
+  })
+
   test('excludes erased type imports and exports from application reachability', () => {
     const result = analyzeProjectModuleContext('/fixture/main.ts', `
 import type { Missing } from './missing'

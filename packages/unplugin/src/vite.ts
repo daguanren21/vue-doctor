@@ -5,7 +5,7 @@ import { createInspectorHubUi, inspectorClientAssets, readInspectorAsset } from 
 import { disposeVueDoctorDevframeMount } from '@daguanren21/vue-doctor-inspector/devframe'
 import type { runDoctor } from '@daguanren21/vue-doctor-runner'
 import type { ComponentLibraryCoverage, Diagnostic, DoctorReport, DoctorRunOptions } from '@daguanren21/vue-doctor-core'
-import { createHostDoctorSession, type HostDoctorAnalysisSession } from './session.js'
+import { createHostDoctorSession, createInspectorRefresh, type HostDoctorAnalysisSession, type InspectorRefresh } from './session.js'
 import type { VueDoctorViteOptions } from './options.js'
 
 export type { VueDoctorRunMode, VueDoctorViteOptions } from './options.js'
@@ -39,6 +39,8 @@ export function createVueDoctorPlugin(options: VueDoctorViteOptions, services: V
   let nativeHost = false
   let initialReport: Promise<DoctorReport> | undefined
   let initialWarningsReported = false
+  let watching = false
+  let refresh: InspectorRefresh | undefined
   let detachWatcher: (() => void) | undefined
   let closing: Promise<void> | undefined
   let closed = false
@@ -46,6 +48,14 @@ export function createVueDoctorPlugin(options: VueDoctorViteOptions, services: V
   const getSession = (root = config?.root ?? process.cwd()) => session ??= createHostDoctorSession(services, {
     root, scope: options.scope, ...(options.config ? { config: options.config } : {})
   })
+  const getRefresh = (root?: string) => {
+    if (!refresh) refresh = createInspectorRefresh(getSession(root), () => watching)
+    return refresh
+  }
+  const invalidate = (path?: string, root?: string) => {
+    initialReport = undefined
+    getRefresh(root).invalidate(path)
+  }
   const getInitialReport = (root?: string) => {
     if (!initialReport) {
       const pending = getSession(root).run()
@@ -60,14 +70,11 @@ export function createVueDoctorPlugin(options: VueDoctorViteOptions, services: V
       const pending = (async () => {
         const report = await getInitialReport(root)
         if (closed) throw new Error('Doctor Inspector host is closed.')
+        const { getReport, run } = getRefresh(root)
         resolvedBackend = createInspectorBackend({
           report,
-          getReport: () => getSession(root).run(),
-          run: () => {
-            const current = getSession(root)
-            current.invalidate()
-            return current.run()
-          },
+          getReport,
+          run,
           clientAssets: inspectorClientAssets,
           readClientAsset: readInspectorAsset
         })
@@ -134,12 +141,35 @@ export function createVueDoctorPlugin(options: VueDoctorViteOptions, services: V
       }, { root: config?.root ?? process.cwd(), scope: options.scope }, (message) => this.warn(message))
     },
     configureServer(server) {
-      const invalidate = (_event: string, path: string) => getSession(server.config.root).invalidate(path)
-      server.watcher?.on('all', invalidate)
+      const watcher = server.config.server?.watch === null ? undefined : server.watcher
+      const onChange = (_event: string, path?: string) => {
+        if (watching) invalidate(path, server.config.root)
+      }
+      const onWatchClose = () => {
+        watching = false
+        initialReport = undefined
+      }
+      const onWatchError = (error: unknown) => {
+        onWatchClose()
+        server.config.logger.warn(`[vue-doctor] File watching unavailable: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      if (watcher) {
+        try {
+          watcher.on('all', onChange)
+          watcher.on('error', onWatchError)
+          watcher.on('close', onWatchClose)
+          watching = true
+        } catch (error) {
+          onWatchError(error)
+        }
+      }
       const onClose = () => { void close() }
       server.httpServer?.once('close', onClose)
       detachWatcher = () => {
-        server.watcher?.off('all', invalidate)
+        watching = false
+        watcher?.off('all', onChange)
+        watcher?.off('error', onWatchError)
+        watcher?.off('close', onWatchClose)
         server.httpServer?.off('close', onClose)
       }
       if (!inspector) return
@@ -170,7 +200,9 @@ export function createVueDoctorPlugin(options: VueDoctorViteOptions, services: V
         }
       }
     },
-    watchChange(id) { session?.invalidate(id) },
+    watchChange(id) {
+      if (session && !closed) invalidate(id)
+    },
     closeBundle: close
   }
 }

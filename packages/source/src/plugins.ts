@@ -1,7 +1,8 @@
 import tsParser from '@typescript-eslint/parser'
-import { collectScriptBindingFacts, resolveImportedBinding, resolveLexicalBinding, type LexicalBindingFact, type ScriptBindingFacts } from './bindings.js'
+import { parseNativeScript } from './native-script.js'
+import { collectScriptBindingFacts, importedName, resolveImportedBinding, resolveLexicalBinding, type LexicalBindingFact, type ScriptBindingFacts } from './bindings.js'
 import { collectPackageImports } from './origins.js'
-import { parseVueScriptContext } from './sfc.js'
+import { parseVueScriptContext, type VueScriptHandoff } from './sfc.js'
 import { walkReferences } from './static-knowledge.js'
 import type {
   SourceApplicationFact,
@@ -47,6 +48,7 @@ type AstNode = {
 export interface AnalyzeProjectModuleContextOptions {
   /** Runtime import roots known to provide Vue, including an npm alias. */
   vueImportRoots?: readonly string[]
+  scriptHandoff?: VueScriptHandoff
 }
 
 /** Extract import-graph and Vue bootstrap facts without running diagnostics. */
@@ -56,33 +58,37 @@ export function analyzeProjectModuleContext(
   options: AnalyzeProjectModuleContextOptions = {}
 ): SourceModuleContext {
   const programs: AstNode[] = []
+  let offsets: number[] | undefined
   const errors: string[] = []
   if (file.endsWith('.vue')) {
-    const parsed = parseVueScriptContext(source, file)
+    const parsed = parseVueScriptContext(source, file, options.scriptHandoff)
     programs.push(...parsed.scriptPrograms as AstNode[])
+    offsets = parsed.offsets
     errors.push(...parsed.errors)
   } else {
     try {
-      programs.push(tsParser.parse(source, {
+      programs.push((parseNativeScript(file, source, undefined) ?? tsParser.parse(source, {
+        // This entry scan consumes syntax, not the parser's ambient scope.
+        lib: [],
         sourceType: 'module',
         ecmaVersion: 'latest',
         filePath: file,
         range: true,
         ecmaFeatures: { jsx: /\.[jt]sx$/i.test(file) }
-      }) as unknown as AstNode)
+      })) as unknown as AstNode)
     } catch (error) {
       errors.push(error instanceof Error ? error.message : String(error))
     }
   }
 
-  const moduleImports = programs.map(program => collectModuleSpecifiers(program, source))
+  const moduleImports = programs.map((program, i) => collectModuleSpecifiers(program, source, offsets?.[i] ?? 0))
   const imports = [...new Set(moduleImports.flatMap((item) => item.imports))].sort(compareText)
   const eagerImports = [...new Set(programs.flatMap((program) => (program.body ?? [])
     .filter(isRuntimeModuleDeclaration)
     .flatMap((node) => typeof node.source?.value === 'string' ? [node.source.value] : [])))].sort(compareText)
   const unresolvedImports = [...new Set(moduleImports.flatMap((item) => item.unresolved))].sort(compareText)
   const globImports = moduleImports.flatMap(item => item.globs)
-  const facts = programs.map((program) => collectVueFacts(file, program, options))
+  const facts = programs.map((program, i) => collectVueFacts(file, program, options, undefined, offsets?.[i]))
   const applications = facts.flatMap((fact) => fact.applications)
   const vueConstructorPlugins = facts.flatMap((fact) => fact.vueConstructorPlugins)
   return { file, imports, eagerImports, ...(globImports.length ? { globImports } : {}), unresolvedImports, applications, vueConstructorPlugins, errors }
@@ -92,12 +98,17 @@ export function analyzeProjectModuleContext(
 export function collectGlobalPlugins(
   file: string,
   program: unknown,
-  options: AnalyzeProjectModuleContextOptions = {}
+  options: AnalyzeProjectModuleContextOptions = {},
+  bindings?: ScriptBindingFacts
 ): VueGlobalPluginUsage[] {
-  const facts = collectVueFacts(file, program, options)
+  return pluginsFromModule(collectVueFacts(file, program, options, bindings))
+}
+
+export function pluginsFromModule(facts: Pick<SourceModuleContext, 'applications' | 'vueConstructorPlugins'>): VueGlobalPluginUsage[] {
+  if (!facts.applications.length && !facts.vueConstructorPlugins?.length) return []
   return deduplicatePlugins([
     ...facts.applications.flatMap((application) => application.plugins),
-    ...facts.vueConstructorPlugins.flatMap((registration) => registration.plugins)
+    ...(facts.vueConstructorPlugins ?? []).flatMap((registration) => registration.plugins)
   ])
 }
 
@@ -109,17 +120,46 @@ export function collectVueApplications(
   return collectVueFacts(file, program, options).applications
 }
 
+const defaultVueRoots = ['vue']
+
+function isFactoryName(name: string | undefined): boolean {
+  return name === 'createApp' || name === 'createSSRApp'
+}
+
+function isConstructorName(name: string | undefined): boolean {
+  return name === 'default' || name === '*'
+}
+
+// All supported receiver chains begin at a runtime ESM import. Module graph
+// evidence (including dynamic imports and globs) is collected independently.
+function hasVueReceiverImport(root: AstNode, roots: readonly string[]): boolean {
+  for (const statement of root.body ?? []) {
+    if (statement.type !== 'ImportDeclaration' || statement.importKind === 'type'
+      || typeof statement.source?.value !== 'string' || !roots.includes(statement.source.value)) continue
+    for (const specifier of statement.specifiers ?? []) {
+      if (specifier.importKind === 'type' || !specifier.local?.name) continue
+      const name = importedName(specifier)
+      if (isConstructorName(name) || isFactoryName(name)) return true
+    }
+  }
+  return false
+}
+
 function collectVueFacts(
   file: string,
   program: unknown,
-  options: AnalyzeProjectModuleContextOptions
+  options: AnalyzeProjectModuleContextOptions,
+  bindings?: ScriptBindingFacts,
+  offset = 0
 ): {
   applications: SourceApplicationFact[]
   vueConstructorPlugins: NonNullable<SourceModuleContext['vueConstructorPlugins']>
 } {
   const root = program as AstNode
-  const vueImportRoots = new Set(options.vueImportRoots?.length ? options.vueImportRoots : ['vue'])
-  const bindingFacts = collectScriptBindingFacts(root)
+  const roots = options.vueImportRoots?.length ? options.vueImportRoots : defaultVueRoots
+  if (!hasVueReceiverImport(root, roots)) return { applications: [], vueConstructorPlugins: [] }
+  const vueImportRoots = new Set(roots)
+  const bindingFacts = bindings ?? collectScriptBindingFacts(root)
   const packageImports = collectPackageImports(root)
   const applications: SourceApplicationFact[] = []
   const constructorPlugins = new Map<string, VueGlobalPluginUsage[]>()
@@ -129,12 +169,11 @@ function collectVueFacts(
   const unavailableBindings = new Set<LexicalBindingFact>()
   const invalidReceivers = new Set<Receiver>()
 
-  const identifierReceiver = (identifier: AstNode): Receiver | undefined => {
-    const binding = resolveLexicalBinding(bindingFacts, identifier)
+  const bindingReceiver = (binding: LexicalBindingFact | undefined): Receiver | undefined => {
     if (!binding || unavailableBindings.has(binding)) return undefined
     const receiver = receivers.get(binding) ?? (
       binding.kind === 'import' && binding.source && vueImportRoots.has(binding.source)
-      && (binding.imported === 'default' || binding.imported === '*')
+      && isConstructorName(binding.imported)
         ? binding.source
         : undefined
     )
@@ -147,7 +186,7 @@ function collectVueFacts(
       if (!binding) return
       if (deferred) unavailableBindings.add(binding)
       else {
-        const receiver = identifierReceiver(reference as AstNode)
+        const receiver = bindingReceiver(binding)
         if (receiver !== undefined) invalidReceivers.add(receiver)
       }
     })
@@ -198,9 +237,10 @@ function collectVueFacts(
       } else if (node.type === 'CallExpression' || node.type === 'NewExpression' || node.type === 'TaggedTemplateExpression') {
         invalidateReferences(node.arguments ?? node.quasi, deferred)
         const callee = unwrap(node.callee ?? node.tag)
-        if (callee?.type === 'MemberExpression' && !isVue3CreateApp(callee, bindingFacts, vueImportRoots)) {
-          const object = unwrap(callee.object)
-          const receiver = object?.type === 'Identifier' ? identifierReceiver(object) : undefined
+        if (callee?.type === 'MemberExpression') {
+          const binding = resolveLexicalBinding(bindingFacts, unwrap(callee.object))
+          if (isVue3CreateApp(callee, binding, vueImportRoots)) return
+          const receiver = bindingReceiver(binding)
           if (!hasKnownVueMethod(memberName(callee), receiver === undefined ? undefined : typeof receiver === 'string')) {
             invalidateReferences(callee.object, deferred)
           }
@@ -218,36 +258,35 @@ function collectVueFacts(
     return false
   })
 
-  const liveVueImport = (rawCallee: AstNode | undefined): boolean => {
-    const callee = unwrap(rawCallee)
-    const identifier = callee?.type === 'MemberExpression' ? unwrap(callee.object) : callee
-    const binding = resolveImportedBinding(bindingFacts, identifier)
-    return Boolean(binding && !unavailableBindings.has(binding) && !invalidReceivers.has(binding.source ?? ''))
-  }
-
   const collectReceiver = (rawExpression: AstNode | undefined, localName?: string): Receiver | undefined => {
     const expression = unwrap(rawExpression)
     if (!expression) return undefined
-    if (expression.type === 'Identifier') return identifierReceiver(expression)
-    if (expression.type === 'CallExpression' && liveVueImport(expression.callee) && isVue3CreateApp(expression.callee, bindingFacts, vueImportRoots)) {
+    if (expression.type === 'Identifier') return bindingReceiver(resolveLexicalBinding(bindingFacts, expression))
+    if (expression.type !== 'CallExpression' && expression.type !== 'NewExpression') return undefined
+    const callee = unwrap(expression.callee)
+    const identifier = callee?.type === 'MemberExpression' ? unwrap(callee.object) : callee
+    const binding = resolveLexicalBinding(bindingFacts, identifier)
+    const live = binding?.kind === 'import' && !unavailableBindings.has(binding) && !invalidReceivers.has(binding.source ?? '')
+    if (expression.type === 'CallExpression' && live && isVue3CreateApp(callee, binding, vueImportRoots)) {
       const rootComponent = unwrap(expression.arguments?.[0])
       const rootBinding = rootComponent?.type === 'Identifier' ? resolveImportedBinding(bindingFacts, rootComponent) : undefined
       const application = applicationFromFactory(
-        file, localName ?? `inline-${expression.range?.[0] ?? applications.length}`, rootComponent, rootBinding
+        file, localName ?? `inline-${expression.range ? offset + expression.range[0] : applications.length}`, rootComponent, rootBinding
       )
       applications.push(application)
       return application
     }
-    if (expression.type === 'NewExpression' && liveVueImport(expression.callee) && findVue2Constructor(expression, bindingFacts, vueImportRoots)) {
-      applications.push(applicationFromVue2(
-        file, localName ?? `vue2-inline-${expression.range?.[0] ?? applications.length}`, expression, bindingFacts
-      ))
+    if (expression.type === 'NewExpression') {
+      if (live && callee?.type === 'Identifier' && isConstructorName(binding.imported) && vueImportRoots.has(binding.source ?? '')) {
+        applications.push(applicationFromVue2(
+          file, localName ?? `vue2-inline-${expression.range ? offset + expression.range[0] : applications.length}`, expression, bindingFacts, binding.source
+        ))
+      }
       // Vue 2 instances are bootstrap evidence, not plugin constructors.
       return undefined
     }
-    const callee = expression.type === 'CallExpression' ? unwrap(expression.callee) : undefined
     if (callee?.type !== 'MemberExpression') return undefined
-    const receiver = collectReceiver(callee.object, localName)
+    const receiver = identifier?.type === 'Identifier' ? bindingReceiver(binding) : collectReceiver(callee.object, localName)
     if (receiver === undefined) return undefined
     const method = memberName(callee)
     if (method === 'use') {
@@ -325,21 +364,15 @@ function resolvePluginRegistration(
 }
 
 function isVue3CreateApp(
-  rawCallee: AstNode | undefined,
-  facts: ReturnType<typeof collectScriptBindingFacts>,
+  callee: AstNode | undefined,
+  binding: LexicalBindingFact | undefined,
   vueImportRoots: ReadonlySet<string>
 ): boolean {
-  const callee = unwrap(rawCallee)
-  if (callee?.type === 'Identifier') {
-    const binding = resolveImportedBinding(facts, callee)
-    return ['createApp', 'createSSRApp'].includes(binding?.imported ?? '') && vueImportRoots.has(binding?.source ?? '')
-  }
-  if (callee?.type !== 'MemberExpression' || callee.computed) return false
-  const namespace = unwrap(callee.object)
+  if (binding?.kind !== 'import' || !vueImportRoots.has(binding.source ?? '')) return false
+  if (callee?.type === 'Identifier') return isFactoryName(binding.imported)
+  if (callee?.type !== 'MemberExpression' || callee.computed || binding.imported !== '*') return false
   const property = unwrap(callee.property)
-  if (namespace?.type !== 'Identifier' || property?.type !== 'Identifier' || !['createApp', 'createSSRApp'].includes(property.name ?? '')) return false
-  const binding = resolveImportedBinding(facts, namespace)
-  return binding?.imported === '*' && vueImportRoots.has(binding.source ?? '')
+  return property?.type === 'Identifier' && isFactoryName(property.name)
 }
 
 function applicationFromFactory(
@@ -363,39 +396,19 @@ function applicationFromFactory(
 }
 
 
-function findVue2Constructor(
-  expression: AstNode | undefined,
-  facts: ReturnType<typeof collectScriptBindingFacts>,
-  vueImportRoots: ReadonlySet<string>
-): AstNode | undefined {
-  const current = unwrap(expression)
-  if (!current) return undefined
-  if (current.type === 'NewExpression') {
-    const callee = unwrap(current.callee)
-    const binding = callee?.type === 'Identifier' ? resolveImportedBinding(facts, callee) : undefined
-    if (
-      binding
-      && (binding.imported === 'default' || binding.imported === '*')
-      && vueImportRoots.has(binding.source ?? '')
-    ) return current
-  }
-  return undefined
-}
-
 function applicationFromVue2(
   file: string,
   appLocalName: string,
   constructor: AstNode,
-  facts: ReturnType<typeof collectScriptBindingFacts>
+  facts: ScriptBindingFacts,
+  vueConstructorImport: string | undefined
 ): SourceApplicationFact {
   const rootComponent = findVue2RootComponent(constructor.arguments?.[0], facts)
-  const callee = unwrap(constructor.callee)
-  const binding = callee?.type === 'Identifier' ? resolveImportedBinding(facts, callee) : undefined
   return {
     file,
     framework: 'vue2.7',
     appLocalName,
-    vueConstructorImport: binding?.source,
+    vueConstructorImport,
     ...(rootComponent
       ? {
           rootComponentImport: rootComponent.source,
@@ -423,7 +436,7 @@ function findVue2RootComponent(
     .map((parameter) => parameter.name!))
   let found: { source: string; localName: string } | undefined
   visitAst(renderValue, (node) => {
-    if (found) return
+    if (found) return false
     if (node.type === 'CallExpression') {
       const callee = unwrap(node.callee)
       if (callee?.type !== 'Identifier' || !callee.name || !renderFactoryNames.has(callee.name)) return
@@ -510,19 +523,19 @@ function isRuntimeModuleDeclaration(node: AstNode): boolean {
     && !(node.specifiers?.length && node.specifiers.every(specifier => specifier.importKind === 'type' || specifier.exportKind === 'type'))
 }
 
-function collectModuleSpecifiers(program: AstNode, source: string): { imports: string[]; unresolved: string[]; globs: SourceGlobImport[] } {
+function collectModuleSpecifiers(program: AstNode, source: string, offset: number): { imports: string[]; unresolved: string[]; globs: SourceGlobImport[] } {
   const imports: string[] = []
   const unresolved: string[] = []
   const globs: SourceGlobImport[] = []
   visitAst(program, (node, parent) => {
-    if (isImportMetaGlob(node)) {
+    if (node.type === 'CallExpression' && isImportMetaGlob(node)) {
       const glob = readGlobImport(node)
       if (!glob) unresolved.push('import.meta.glob requires literal patterns and supported static module options.')
-      else if (!isKeysOnlyGlob(node, parent, source)) globs.push(glob)
+      else if (!isKeysOnlyGlob(node, parent, source, offset)) globs.push(glob)
     }
     if (
-      isRuntimeModuleDeclaration(node)
-      && typeof node.source?.value === 'string'
+      typeof node.source?.value === 'string'
+      && isRuntimeModuleDeclaration(node)
     ) imports.push(node.source.value)
     if (node.type === 'ImportExpression') {
       if (typeof node.source?.value === 'string') imports.push(node.source.value)
@@ -544,17 +557,17 @@ function collectModuleSpecifiers(program: AstNode, source: string): { imports: s
 function isImportMetaGlob(node: AstNode): boolean {
   const callee = node.callee
   const object = callee?.object
-  return node.type === 'CallExpression' && callee?.type === 'MemberExpression' && !callee.computed
+  return callee?.type === 'MemberExpression' && !callee.computed
     && callee.property?.name === 'glob' && object?.type === 'MetaProperty'
     && (object.meta as AstNode)?.name === 'import' && object.property?.name === 'meta'
 }
 
-function isKeysOnlyGlob(node: AstNode, parent: AstNode | undefined, source: string): boolean {
+function isKeysOnlyGlob(node: AstNode, parent: AstNode | undefined, source: string, offset: number): boolean {
   if (parent?.type !== 'CallExpression' || parent.arguments?.[0] !== node
     || !parent.callee?.range || !node.range) return false
   // Vite recognizes this exact lexical form even when Object is shadowed.
-  const callee = source.slice(...parent.callee.range)
-  const gap = source.slice(parent.callee.range[1], node.range[0])
+  const callee = source.slice(offset + parent.callee.range[0], offset + parent.callee.range[1])
+  const gap = source.slice(offset + parent.callee.range[1], offset + node.range[0])
     .replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, ' ')
   return /\bObject\.keys$/.test(callee) && /^\(\s*$/.test(gap)
 }
@@ -590,8 +603,10 @@ function readGlobImport(node: AstNode): SourceGlobImport | undefined {
 
 function visitAst(node: AstNode, visit: (node: AstNode, parent?: AstNode) => void | boolean, parent?: AstNode): void {
   if (visit(node, parent) === false) return
-  for (const [key, value] of Object.entries(node)) {
-    if (['parent', 'loc', 'range', 'tokens', 'comments'].includes(key)) continue
+  for (const key in node) {
+    if (key === 'parent' || key === 'loc' || key === 'range' || key === 'tokens' || key === 'comments' || !Object.hasOwn(node, key)) continue
+    const value = node[key]
+    if (!value || typeof value !== 'object') continue
     if (Array.isArray(value)) {
       for (const child of value) if (isAstNode(child)) visitAst(child, visit, node)
     } else if (isAstNode(value)) {

@@ -1,6 +1,9 @@
-import tsParser from '@typescript-eslint/parser'
-import { parse as parseSfcDescriptor, type SFCDescriptor } from '@vue/compiler-sfc'
+import tsParser, { type ParserOptions } from '@typescript-eslint/parser'
+import { parse as parseExpressionScript, VisitorKeys } from 'espree'
+import { parse as parseSfcDescriptor, parseCache, type SFCDescriptor, type SFCParseResult } from '@vue/compiler-sfc'
 import { parse as parseJavaScript, parseForESLint } from 'vue-eslint-parser'
+import { parseNativeScript } from './native-script.js'
+import { compilerTemplate } from './compiler-template.js'
 import type {
   ParsedVueDocument,
   ParsedVueSource,
@@ -18,15 +21,82 @@ interface ParsedBlock {
   errorOffset?: number
 }
 
-export function parseVueSource(source: string, file: string): ParsedVueSource {
-  const { descriptor, errors } = parseSfcDescriptor(source, { filename: file, ignoreEmpty: false })
+interface ParsedScripts {
+  sfc?: SFCParseResult
+  script: ParsedBlock
+  scriptSetup: ParsedBlock
+  scriptPrograms: unknown[]
+}
+
+/** With source maps disabled, sourceRoot only separates our transient entries
+ * from normal compiler consumers. Locate the result by identity, never by
+ * reconstructing Vue's private cache key or clearing a host's entire cache. */
+export function parseAnalysisDescriptor(source: string, file: string): SFCParseResult {
+  const result = parseSfcDescriptor(source, {
+    filename: file, ignoreEmpty: false, sourceMap: false, sourceRoot: 'vue-doctor://analysis',
+    // Production builds otherwise discard comments before we can check recovery.
+    templateParseOptions: { comments: true }
+  })
+  for (const [key, entry] of parseCache) {
+    if (entry !== result) continue
+    parseCache.delete(key)
+    break
+  }
+  return result
+}
+
+/** One generation only. A descriptor from a different read must never supply script locations. */
+export class VueScriptHandoff {
+  constructor(readonly scope: 'full' | 'syntax-only' = 'full') {}
+  readonly #entries = new Map<string, { source: string; scripts: ParsedScripts }>()
+  #remaining = 1024 * 1024
+
+  remember(file: string, source: string, scripts: ParsedScripts): void {
+    if (this.#entries.size >= 128 || source.length > this.#remaining) return
+    this.#entries.set(file, { source, scripts })
+    this.#remaining -= source.length
+  }
+
+  has(file: string): boolean {
+    return this.#entries.has(file)
+  }
+
+  take(file: string, source: string): ParsedScripts | undefined {
+    const entry = this.#entries.get(file)
+    this.#entries.delete(file)
+    return entry?.source === source ? entry.scripts : undefined
+  }
+
+  discard(file: string): void {
+    this.#entries.delete(file)
+  }
+
+  clear(): void {
+    this.#entries.clear()
+  }
+}
+
+export function parseVueSource(
+  source: string,
+  file: string,
+  handoff?: VueScriptHandoff,
+  templateScope: 'full' | 'syntax-only' = 'full'
+): ParsedVueSource {
+  const retained = handoff?.take(file, source)
+  const { descriptor, errors } = retained?.sfc ?? parseAnalysisDescriptor(source, file)
   const { failures: descriptorFailures, blocksByError } = collectDescriptorFailures(errors, source)
-  const template = withDescriptorFailure(
-    'template',
-    parseTemplateBlock(descriptor.template?.content, descriptor.template?.lang, descriptor.template?.src),
-    descriptorFailures
-  )
-  const { script, scriptSetup, scriptPrograms } = parseScripts(descriptor, source, file, descriptorFailures)
+  const block = descriptor.template
+  const projected = templateScope === 'syntax-only' && !errors.length && block && !block.src && !block.lang
+    ? compilerTemplate(block, parseTemplateFragment)
+    : undefined
+  const template: ParsedBlock = projected
+    ? { result: blockResult('template', 'available'), ast: projected, source: `<template>${block!.content}</template>` }
+    : withDescriptorFailure(
+        'template',
+        parseTemplateBlock(block?.content, block?.lang, block?.src, templateScope),
+        descriptorFailures
+      )
+  const { script, scriptSetup, scriptPrograms } = retained ?? parseScripts(descriptor, source, file, descriptorFailures, templateScope)
 
 
   const parsedBlocks = [template, script, scriptSetup]
@@ -34,7 +104,7 @@ export function parseVueSource(source: string, file: string): ParsedVueSource {
     blocks: parsedBlocks.map(block => block.result),
     ...(template.ast
       ? {
-          templateAst: remapTemplateLocations(template.ast, source, descriptor.template?.loc.start.offset ?? 0),
+          templateAst: projected ?? remapTemplateLocations(template.ast, source, block?.loc.start.offset ?? 0, templateScope === 'full'),
           templateSource: template.source
         }
       : {}),
@@ -44,12 +114,15 @@ export function parseVueSource(source: string, file: string): ParsedVueSource {
 }
 
 /** Application context needs script facts, not template expressions or their remapped AST. */
-export function parseVueScriptContext(source: string, file: string) {
-  const { descriptor, errors } = parseSfcDescriptor(source, { filename: file, ignoreEmpty: false, sourceMap: false })
-  const { failures } = collectDescriptorFailures(errors, source)
-  const { script, scriptSetup, scriptPrograms } = parseScripts(descriptor, source, file, failures)
+export function parseVueScriptContext(source: string, file: string, handoff?: VueScriptHandoff) {
+  const sfc = parseAnalysisDescriptor(source, file)
+  const { failures } = collectDescriptorFailures(sfc.errors, source)
+  const scripts = parseScripts(sfc.descriptor, source, file, failures, handoff?.scope ?? 'graph')
+  handoff?.remember(file, source, { ...scripts, sfc })
+  const { script, scriptSetup, scriptPrograms, offsets } = scripts
   return {
     scriptPrograms,
+    offsets,
     errors: [script.result, scriptSetup.result]
       .filter(block => block.status === 'failed')
       .map(block => `${block.kind}: ${block.message ?? 'parse failed'}`)
@@ -60,23 +133,32 @@ function parseScripts(
   descriptor: SFCDescriptor,
   source: string,
   file: string,
-  failures: Map<SourceBlockKind, unknown>
+  failures: Map<SourceBlockKind, unknown>,
+  mode: 'full' | 'syntax-only' | 'graph'
 ) {
   const script = withDescriptorFailure(
     'script',
-    parseScriptBlock('script', descriptor.script?.content, descriptor.script?.lang, file, descriptor.script?.src),
+    parseScriptBlock('script', descriptor.script?.content, descriptor.script?.lang, file, descriptor.script?.src, mode),
     failures
   )
   const scriptSetup = withDescriptorFailure(
     'script-setup',
-    parseScriptBlock('script-setup', descriptor.scriptSetup?.content, descriptor.scriptSetup?.lang, file, descriptor.scriptSetup?.src),
+    parseScriptBlock('script-setup', descriptor.scriptSetup?.content, descriptor.scriptSetup?.lang, file, descriptor.scriptSetup?.src, mode),
     failures
   )
-  const scriptPrograms = [
-    script.ast ? remapScriptLocations(script.ast, source, descriptor.script?.loc.start.offset ?? 0) : undefined,
-    scriptSetup.ast ? remapScriptLocations(scriptSetup.ast, source, descriptor.scriptSetup?.loc.start.offset ?? 0) : undefined
-  ].filter(ast => ast !== undefined)
-  return { script, scriptSetup, scriptPrograms }
+  // Graph-only consumers need absolute offsets only for inline app IDs and
+  // glob syntax. Leave all other ranges block-local instead of walking the AST.
+  const scriptPrograms: unknown[] = []
+  const offsets: number[] | undefined = mode === 'graph' ? [] : undefined
+  function addProgram(block: ParsedBlock, offset: number) {
+    if (!block.ast) return
+    if (offsets) offsets.push(offset)
+    else remapScriptLocations(block.ast, source, offset)
+    scriptPrograms.push(block.ast)
+  }
+  addProgram(script, descriptor.script?.loc.start.offset ?? 0)
+  addProgram(scriptSetup, descriptor.scriptSetup?.loc.start.offset ?? 0)
+  return { script, scriptSetup, scriptPrograms, offsets }
 }
 
 function createParsedVueDocument(
@@ -228,7 +310,39 @@ function withDescriptorFailure<T extends ParsedBlock>(
   } as T
 }
 
-function parseTemplateBlock(content: string | undefined, lang: string | undefined, src?: string): ParsedBlock {
+// Vue consumes tokens and comments even for synthetic directive wrappers.
+const expressionOptions = {
+  sourceType: 'module', ecmaVersion: 'latest', range: true, loc: true, tokens: true, comment: true
+} as const
+
+const syntaxTemplateParser = {
+  parseForESLint(code: string, options: ParserOptions) {
+    // JS and TS can both accept f<T>(x) but build different trees. Keep
+    // angle-bracket fragments on the TS parser, including decoded entities.
+    if (!code.includes('<')) {
+      try {
+        return { ast: parseExpressionScript(code, expressionOptions), visitorKeys: VisitorKeys }
+      } catch (error) {
+        // Type annotations, assertions and invalid JS all need the original
+        // parser's grammar, recovery and error offsets.
+        if (!(error instanceof SyntaxError)) throw error
+      }
+    }
+    return tsParser.parseForESLint(code, options)
+  }
+}
+
+function parseTemplateFragment(text: string) {
+  const fragment = parseTemplateBlock(text, undefined, undefined, 'syntax-only')
+  return (fragment.ast as ReturnType<typeof parseForESLint>['ast'] | undefined)?.templateBody
+}
+
+function parseTemplateBlock(
+  content: string | undefined,
+  lang: string | undefined,
+  src: string | undefined,
+  scope: 'full' | 'syntax-only'
+): ParsedBlock {
   if (src) return { result: blockResult('template', 'failed', lang, `External template source is unavailable: ${src}`) }
   if (content === undefined) {
     return { result: blockResult('template', 'absent') }
@@ -241,6 +355,9 @@ function parseTemplateBlock(content: string | undefined, lang: string | undefine
   try {
     const source = `<template>${content}</template>`
     const parsed = parseForESLint(source, {
+      // The runner discards the AST. Public AST consumers need standard globals
+      // excluded from VExpressionContainer.references.
+      ...(scope === 'syntax-only' ? { lib: [] } : {}),
       sourceType: 'module',
       ecmaVersion: 'latest',
       ecmaFeatures: { jsx: true },
@@ -249,7 +366,7 @@ function parseTemplateBlock(content: string | undefined, lang: string | undefine
         jsx: 'espree',
         ts: tsParser,
         tsx: tsParser,
-        '<template>': tsParser
+        '<template>': scope === 'syntax-only' ? syntaxTemplateParser : tsParser
       }
     })
     const templateErrors = ((parsed.ast.templateBody as { errors?: unknown[] } | undefined)?.errors ?? [])
@@ -284,7 +401,8 @@ function parseScriptBlock(
   content: string | undefined,
   lang: string | undefined,
   file: string,
-  src?: string
+  src: string | undefined,
+  mode: 'full' | 'syntax-only' | 'graph'
 ): ParsedBlock {
   if (src) return { result: blockResult(kind, 'failed', lang, `External script source is unavailable: ${src}`) }
   if (content === undefined) {
@@ -296,14 +414,22 @@ function parseScriptBlock(
   }
 
   try {
-    const ast = lang === 'ts' || lang === 'tsx'
+    const typescript = lang === 'ts' || lang === 'tsx'
+    // Espree rejects decorators in JavaScript, while Oxc accepts them.
+    // Keep the host grammar for those blocks and for public token streams.
+    const native = mode === 'full' || (!typescript && /@|^\s*</u.test(content))
+      ? undefined
+      : parseNativeScript(file, content, typescript ? lang : 'jsx')
+    const ast = native ?? (typescript
       ? tsParser.parse(content, {
+          // Only script ASTs discard the scope manager; template references need globals.
+          lib: [],
           sourceType: 'module',
           ecmaVersion: 'latest',
           filePath: scriptFilePath(file, lang),
           ecmaFeatures: { jsx: lang === 'tsx' }
         })
-      : parseJavaScriptBlock(content)
+      : parseJavaScriptBlock(content, mode))
     return {
       result: blockResult(kind, 'available', lang),
       ast
@@ -323,8 +449,15 @@ function parserErrorOffset(error: unknown, contentLength: number, prefixLength =
     : undefined
 }
 
-function parseJavaScriptBlock(content: string) {
+function parseJavaScriptBlock(content: string, mode: 'full' | 'syntax-only' | 'graph') {
+  // Only public AST consumers need lexical metadata. Graph extraction
+  // reads ranges, while source diagnostics also need line/column locations.
+  const full = mode === 'full' || /^\s*</u.test(content)
   return parseJavaScript(content, {
+    tokens: full,
+    comment: full,
+    loc: full || mode !== 'graph',
+    range: true,
     sourceType: 'module',
     ecmaVersion: 'latest',
     ecmaFeatures: { jsx: true }
@@ -348,7 +481,7 @@ function createLocationResolver(source: string) {
   }
 }
 
-function remapTemplateLocations(ast: unknown, originalSource: string, contentOffset: number) {
+function remapTemplateLocations(ast: unknown, originalSource: string, contentOffset: number, fullLocations: boolean) {
   const syntheticPrefixLength = '<template>'.length
   const toLocation = createLocationResolver(originalSource)
   const visit = (value: unknown) => {
@@ -363,13 +496,17 @@ function remapTemplateLocations(ast: unknown, originalSource: string, contentOff
       const endOffset = contentOffset + Math.max(0, node.range[1] - syntheticPrefixLength)
       node.loc = { start: toLocation(startOffset), end: toLocation(endOffset) }
     }
-    for (const [key, child] of Object.entries(node)) if (key !== 'parent') visit(child)
+    for (const key in node) {
+      if (key === 'parent' || key === 'range' || key === 'loc' || !Object.hasOwn(node, key)) continue
+      if (!fullLocations && (key === 'tokens' || key === 'comments')) continue
+      visit((node as Record<string, unknown>)[key])
+    }
   }
   visit(ast)
   return ast
 }
 
-function remapScriptLocations(ast: unknown, originalSource: string, contentOffset: number) {
+function remapScriptLocations(ast: unknown, originalSource: string, contentOffset: number): void {
   const toLocation = createLocationResolver(originalSource)
   const visit = (value: unknown) => {
     if (!value || typeof value !== 'object') return
@@ -385,18 +522,19 @@ function remapScriptLocations(ast: unknown, originalSource: string, contentOffse
       }
       parent?: unknown
     }
-    if (node.range && node.loc) {
+    // Native ESTree nodes supply UTF-16 ranges without loc objects.
+    if (node.range) {
       const startOffset = contentOffset + node.range[0]
       const endOffset = contentOffset + node.range[1]
       node.range = [startOffset, endOffset]
       node.loc = { start: toLocation(startOffset), end: toLocation(endOffset) }
     }
-    for (const [key, child] of Object.entries(node)) {
-      if (key !== 'parent') visit(child)
+    for (const key in node) {
+      if (key === 'parent' || key === 'range' || key === 'loc' || !Object.hasOwn(node, key)) continue
+      visit((node as Record<string, unknown>)[key])
     }
   }
   visit(ast)
-  return ast
 }
 
 function scriptFilePath(file: string, lang: string | undefined) {

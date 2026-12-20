@@ -166,6 +166,21 @@ export default { methods: { safe() { this.close() }, ...runtimeMethods } }
     expect(options.components[0]?.events.every((event) => event.handler === undefined)).toBe(true)
   })
 
+  test('handles later template writes and local parameter shadows when resolving the first listener', () => {
+    const result = analyzeSourceText('/project/App.vue', `<script setup lang="ts">
+type Payload = { id: number }
+function change(value: Payload) { save(value) }
+function close(value: Payload) { items.forEach((value: Payload) => save(value)) }
+</script><template>
+  <ExampleInput @change="change" @close="close" />
+  <ExampleInput @close="close" @reset="change = replacement" />
+</template>`)
+    const first = result.components[0]?.events
+    expect(first?.[0]?.handler).toBeUndefined()
+    expect(first?.[1]?.handler).toMatchObject({ kind: 'reference', parameters: ['value'], payloadUsage: 'ignored' })
+    expect(result.components[1]?.events[0]?.handler).toEqual(first?.[1]?.handler)
+  })
+
   test('resolves listener-valued expressions inside the parser statement wrapper', () => {
     const result = analyzeSourceText('/project/App.vue', `<script setup>
 function consume(value) { save(value) }
@@ -386,6 +401,15 @@ export default {
     expect(result.components[0]?.directives).toEqual([
       expect.objectContaining({ name: 'loading', modifiers: ['fullscreen'], expression: 'busy' })
     ])
+  })
+
+  test('keeps standard globals out of public template references', () => {
+    const result = analyzeSourceText('App.vue', '<template><div>{{ Math.round(price) + Date.now() }}</div></template>')
+    const ast = result.parsed!.templateAst as {
+      templateBody: { children: Array<{ children: Array<{ references: Array<{ id: { name: string } }> }> }> }
+    }
+    const refs = ast.templateBody.children[0]!.children[0]!.references
+    expect(refs.map(ref => ref.id.name)).toEqual(['price'])
   })
 
   test('parses TypeScript assertions and typed callbacks in template expressions', async () => {

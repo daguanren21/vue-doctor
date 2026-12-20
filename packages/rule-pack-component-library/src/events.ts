@@ -19,6 +19,16 @@ import type {
 } from './types.js'
 import { getComponentLibraryRuleDefaultSeverity } from './rules.js'
 
+export function resolveComponentVueMajor(
+  options: Pick<DiagnoseComponentLibraryUsageOptions, 'vueVersion' | 'vueVersions'>,
+  file: string
+): number | undefined {
+  const version = options.vueVersions && Object.prototype.hasOwnProperty.call(options.vueVersions, file)
+    ? options.vueVersions[file]
+    : options.vueVersion
+  return resolveVueVersion(version)?.major
+}
+
 export function diagnoseComponentLibraryUsage(
   options: DiagnoseComponentLibraryUsageOptions
 ): ComponentLibraryUsageDiagnostic[] {
@@ -26,21 +36,19 @@ export function diagnoseComponentLibraryUsage(
 }
 
 export function diagnoseComponentLibraryUsageResult(
-  options: DiagnoseComponentLibraryUsageOptions
+  options: DiagnoseComponentLibraryUsageOptions,
+  index = new ContractNameIndex()
 ): ComponentLibraryUsageResult {
   const diagnostics: ComponentLibraryUsageDiagnostic[] = []
   const skippedChecks: ComponentLibraryUsageResult['skippedChecks'] = []
 
   for (const match of options.matches) {
     const { contract, usage } = match
-    const version = options.vueVersions && Object.prototype.hasOwnProperty.call(options.vueVersions, usage.file)
-      ? options.vueVersions[usage.file]
-      : options.vueVersion
-    const vueMajor = resolveVueVersion(version)?.major
+    const vueMajor = resolveComponentVueMajor(options, usage.file)
 
     for (const model of usage.models) {
       const names = getModelContractNames(model, contract, vueMajor)
-      const support = names ? classifyComponentEventSupport(contract, names.eventName) : 'unknown'
+      const support = names ? classifyComponentEventSupport(contract, names.eventName, index) : 'unknown'
       if (support === 'unsupported' && names) {
         diagnostics.push(createUnsupportedModelDiagnostic(match, model, names))
       } else if (support === 'unknown') {
@@ -59,7 +67,7 @@ export function diagnoseComponentLibraryUsageResult(
       if (isDirectiveCompanionAttribute(usage, prop.name)) {
         continue
       }
-      const support = classifyComponentPropSupport(contract, prop.name, match.contracts)
+      const support = classifyComponentPropSupport(contract, prop.name, match.contracts, undefined, index)
       if (support === 'unsupported') {
         diagnostics.push(createUnsupportedPropDiagnostic(match, prop))
         continue
@@ -69,7 +77,7 @@ export function diagnoseComponentLibraryUsageResult(
         continue
       }
       if (support === 'declared') {
-        const propContract = getPropContract(contract.props.entries, prop.name)
+        const propContract = index.get(contract.props.entries, prop.name)
         if (!propContract) continue
         const compatibility = contract.props.knowledge === 'known' && contract.props.issues.length === 0
           ? classifyPropTypeCompatibility(prop, propContract)
@@ -115,7 +123,7 @@ export function diagnoseComponentLibraryUsageResult(
     }
 
     for (const slot of usage.slots) {
-      const support = classifyComponentSlotSupport(contract, slot.name)
+      const support = classifyComponentSlotSupport(contract, slot.name, index)
       if (support === 'unsupported') {
         diagnostics.push(createUnsupportedSlotDiagnostic(match, slot))
       } else if (support === 'unknown') {
@@ -132,7 +140,7 @@ export function diagnoseComponentLibraryUsageResult(
 
     for (const event of usage.events) {
       if (!isComponentEventListener(event, vueMajor)) continue
-      const support = classifyComponentEventSupport(contract, event.name)
+      const support = classifyComponentEventSupport(contract, event.name, index)
       if (support === 'unsupported') {
         diagnostics.push(createUnsupportedEventDiagnostic(match, event.name))
         continue
@@ -150,7 +158,7 @@ export function diagnoseComponentLibraryUsageResult(
       }
       if (support !== 'declared') continue
 
-      const eventContract = getEventContract(contract.events.entries, event.name)
+      const eventContract = index.get(contract.events.entries, event.name)
       if (!eventContract) continue
       const payload = classifyEventPayloadCompatibility(event, contract.events, eventContract)
       if (payload === 'incompatible') {
@@ -185,7 +193,7 @@ export function hasUnresolvedRequiredPropSpread(
     && [...contract.props.entries.values()].some((prop) => isMissingRequiredProp(prop, usage, contract, vueMajor))
 }
 
-function isDirectiveCompanionAttribute(
+export function isDirectiveCompanionAttribute(
   usage: ComponentUsageContractMatch['usage'],
   propName: string
 ): boolean {
@@ -232,9 +240,10 @@ function createUnsupportedModelDiagnostic(
 
 function classifyComponentEventSupport(
   contract: ComponentContract,
-  eventName: string
+  eventName: string,
+  index: ContractNameIndex
 ): ComponentPropSupport {
-  if (hasEventContract(contract.events.entries, eventName)) {
+  if (index.get(contract.events.entries, eventName)) {
     return 'declared'
   }
   if (contract.events.acceptance === 'open' || contract.fallthrough.listeners === 'open') {
@@ -316,23 +325,24 @@ export function classifyComponentPropSupport(
   contract: ComponentContract,
   propName: string,
   contracts?: ComponentContractMap,
-  visited = new Set<ComponentContract>()
+  visited?: Set<ComponentContract>,
+  index?: ContractNameIndex
 ): ComponentPropSupport {
-  if (isUniversalProp(propName) || hasPropContract(contract.props.entries, propName)) {
+  if (isUniversalProp(propName) || getNamedContract(contract.props.entries, propName, index)) {
     return 'declared'
   }
   if (contract.props.acceptance === 'open') {
     return 'accepted'
   }
 
-  if (visited.has(contract)) {
+  if (visited?.has(contract)) {
     return 'unknown'
   }
-  const nextVisited = new Set(visited).add(contract)
-  const targets = contract.fallthrough.attributeTargets ?? []
-  if (targets.length > 0) {
+  const targets = contract.fallthrough.attributeTargets
+  if (targets?.length) {
+    const nextVisited = new Set(visited).add(contract)
     return combineForwardTargetSupport(targets.map((target) => (
-      classifyForwardTargetSupport(target, propName, contracts, nextVisited)
+      classifyForwardTargetSupport(target, propName, contracts, nextVisited, index)
     )))
   }
 
@@ -353,24 +363,25 @@ function classifyForwardTargetSupport(
   target: AttributeForwardTarget,
   propName: string,
   contracts: ComponentContractMap | undefined,
-  visited: Set<ComponentContract>
+  visited: Set<ComponentContract>,
+  index?: ContractNameIndex
 ): ComponentPropSupport {
-  const normalized = normalizePropName(propName)
-  if (target.excludedAttributes?.some((name) => normalizePropName(name) === normalized)) {
+  const normalized = normalizeContractName(propName)
+  if (target.excludedAttributes?.some((name) => normalizeContractName(name) === normalized)) {
     return 'unsupported'
   }
   if (target.kind === 'element') {
     if (!target.supportedAttributes) {
       return 'unknown'
     }
-    return target.supportedAttributes.some((name) => normalizePropName(name) === normalized)
+    return target.supportedAttributes.some((name) => normalizeContractName(name) === normalized)
       ? 'accepted'
       : 'unsupported'
   }
 
   const child = contracts?.components.get(target.name)
   return child
-    ? classifyComponentPropSupport(child, propName, contracts, visited)
+    ? classifyComponentPropSupport(child, propName, contracts, visited, index)
     : 'unknown'
 }
 
@@ -457,9 +468,10 @@ function createUnsupportedSlotDiagnostic(
 
 function classifyComponentSlotSupport(
   contract: ComponentContract,
-  slotName: string
+  slotName: string,
+  index: ContractNameIndex
 ): ComponentPropSupport {
-  if (hasSlotContract(contract.slots.entries, slotName)) return 'declared'
+  if (index.get(contract.slots.entries, slotName)) return 'declared'
   if (contract.slots.acceptance === 'open') return 'accepted'
   return contract.slots.knowledge === 'known'
     && contract.slots.acceptance === 'closed'
@@ -493,7 +505,7 @@ function createContractSkip(
   }
 }
 
-function getDimensionGapReason(
+export function getDimensionGapReason(
   dimension: Pick<ContractDimension<unknown>, 'knowledge' | 'issues'>
 ): 'missing-capability' | 'partial-contract' {
   return dimension.knowledge === 'partial' || dimension.issues.length > 0
@@ -501,23 +513,42 @@ function getDimensionGapReason(
     : 'missing-capability'
 }
 
-function hasPropContract(props: Map<string, PropContract>, name: string): boolean {
-  return Boolean(getPropContract(props, name))
-}
+/** One immutable contract snapshot. Exact names win; normalized ties keep insertion order. */
+export class ContractNameIndex {
+  readonly #names = new WeakMap<object, Map<string, string>>()
 
-function getPropContract(
-  props: Map<string, PropContract>,
-  name: string
-): PropContract | undefined {
-  const exact = props.get(name)
-  if (exact) {
-    return exact
+  get<T>(entries: ReadonlyMap<string, T>, name: string): T | undefined {
+    return getNamedContract(entries, name, this)
   }
 
-  const normalized = normalizePropName(name)
-  return [...props.entries()].find(([contractName]) => (
-    normalizePropName(contractName) === normalized
-  ))?.[1]
+  resolve(entries: ReadonlyMap<string, unknown>, normalized: string): string | undefined {
+    let names = this.#names.get(entries)
+    if (!names) {
+      names = new Map()
+      for (const key of entries.keys()) {
+        const alias = normalizeContractName(key)
+        if (!names.has(alias)) names.set(alias, key)
+      }
+      this.#names.set(entries, names)
+    }
+    return names.get(normalized)
+  }
+}
+
+function getNamedContract<T>(entries: ReadonlyMap<string, T>, name: string, index?: ContractNameIndex): T | undefined {
+  if (!entries.size) return undefined
+  const exact = entries.get(name)
+  if (exact !== undefined) return exact
+
+  const normalized = normalizeContractName(name)
+  if (index) {
+    const key = index.resolve(entries, normalized)
+    return key === undefined ? undefined : entries.get(key)
+  }
+  for (const [contractName, entry] of entries) {
+    if (normalizeContractName(contractName) === normalized) return entry
+  }
+  return undefined
 }
 
 function isMissingRequiredProp(
@@ -533,7 +564,7 @@ function isMissingRequiredProp(
     return false
   }
   const provided = collectProvidedPropNames(usage, contract, vueMajor)
-  return !provided.has(normalizePropName(propContract.name))
+  return !provided.has(normalizeContractName(propContract.name))
 }
 
 function collectProvidedPropNames(
@@ -543,15 +574,15 @@ function collectProvidedPropNames(
 ): Set<string> {
   const names = new Set<string>()
   for (const prop of usage.props) {
-    names.add(normalizePropName(prop.name))
+    names.add(normalizeContractName(prop.name))
   }
   for (const model of usage.models) {
     const mapping = getModelContractNames(model, contract, vueMajor)
     if (!mapping) continue
     const { propName } = mapping
-    names.add(normalizePropName(propName))
-    names.add(normalizePropName(toCamelCase(propName)))
-    names.add(normalizePropName(toKebabCase(propName)))
+    names.add(normalizeContractName(propName))
+    names.add(normalizeContractName(toCamelCase(propName)))
+    names.add(normalizeContractName(toKebabCase(propName)))
   }
   return names
 }
@@ -800,50 +831,11 @@ function toKebabCase(value: string): string {
     .toLowerCase()
 }
 
-function hasEventContract(
-  events: Map<string, EventContract>,
-  name: string
-): boolean {
-  return Boolean(getEventContract(events, name))
-}
-
-function getEventContract(
-  events: Map<string, EventContract>,
-  name: string
-): EventContract | undefined {
-  const exact = events.get(name)
-  if (exact) {
-    return exact
-  }
-
-  const normalized = normalizeEventName(name)
-  return [...events.entries()].find(([contractName]) => (
-    normalizeEventName(contractName) === normalized
-  ))?.[1]
-}
-
-function hasSlotContract(slots: Map<string, { name: string }>, name: string): boolean {
-  if (slots.has(name)) {
-    return true
-  }
-
-  const normalized = normalizeSlotName(name)
-  return [...slots.keys()].some((contractName) => normalizeSlotName(contractName) === normalized)
-}
-
 function isUniversalProp(name: string): boolean {
   return universalProps.has(name) || name.startsWith('data-') || name.startsWith('aria-')
 }
 
-function normalizePropName(name: string): string {
-  return name.replace(/[-_:]/g, '').toLowerCase()
-}
-
-function normalizeEventName(name: string): string {
-  return name.replace(/[-_:]/g, '').toLowerCase()
-}
-
-function normalizeSlotName(name: string): string {
+function normalizeContractName(name: string): string {
   return name.replace(/[-_:]/g, '').toLowerCase()
 }
 

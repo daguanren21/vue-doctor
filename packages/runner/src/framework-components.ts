@@ -1,4 +1,4 @@
-import { resolveVueVersion, type PackageResolution, type ProjectContext } from '@daguanren21/vue-doctor-core'
+import { resolveVueVersion, type PackageResolution, type ProjectContext, type ProjectPackageContext } from '@daguanren21/vue-doctor-core'
 import type { VueComponentUsage } from '@daguanren21/vue-doctor-source'
 
 const builtinExports: Record<string, true> = {
@@ -9,12 +9,20 @@ const reservedTags: Record<string, true> = {
   transition: true, 'transition-group': true, 'keep-alive': true, teleport: true, suspense: true
 }
 
+export function indexTargetPackages(projectContext: ProjectContext | undefined) {
+  const owners = new Map<string, ProjectPackageContext>()
+  for (const pkg of projectContext?.packages ?? []) {
+    for (const file of pkg.targetFiles) if (!owners.has(file)) owners.set(file, pkg)
+  }
+  return owners
+}
+
 /** Framework-owned template work is not a third-party component-library contract. */
 export function isFrameworkComponentUsage(
   usage: VueComponentUsage,
-  projectContext: ProjectContext | undefined
+  owner: ProjectPackageContext | undefined
 ): boolean {
-  const inventory = projectContext?.packages.find((item) => item.targetFiles.includes(usage.file))?.inventory
+  const inventory = owner?.inventory
   if (!inventory || !isVue3(inventory.vue)) return false
 
   // Vue 3 resolves these exact compiler-reserved tags before setup bindings and

@@ -2,12 +2,15 @@ import {
   isDoctorRuleApplicable,
   isDoctorRuleEnabled,
   resolveDoctorRuleSeverity,
+  type DiagnosticSeverity,
   type DoctorRuleCheck,
   type DoctorRuleDefinition,
   type DoctorRulePackContext,
   type DoctorRulePackResult,
   type EvidenceLocation,
-  type SkippedCheckReason
+  type ProjectPackageContext,
+  type SkippedCheckReason,
+  type VueSourceFileResult
 } from '@daguanren21/vue-doctor-core'
 import type { SourceDocument, SourceDocumentBlock } from '@daguanren21/vue-doctor-source'
 import type { File as BabelFile, Node as BabelNode } from '@babel/types'
@@ -45,6 +48,19 @@ type ParsedBlock =
   | { status: 'parsed'; ast: OxcProgram | BabelFile }
   | { status: 'parse-failed'; message: string; range?: RuleSourceRange }
   | { status: 'unavailable'; message: string }
+
+interface BlockParser {
+  lastRule: ExecutableScriptRule
+  parse(document: Readonly<SourceDocument>, block: Readonly<SourceDocumentBlock>): Promise<ParsedBlock>
+  cache: Map<Readonly<SourceDocumentBlock>, Promise<ParsedBlock>>
+}
+
+interface ScriptRun {
+  rules: Record<ScriptRuleCheck['parser'], ExecutableScriptRule[]>
+  parsers: Map<string, Map<ExecutableScriptRule, BlockParser>>
+  owners?: Map<string, ProjectPackageContext>
+  fileResults?: Map<string, VueSourceFileResult>
+}
 
 interface BlockFailure {
   document: Readonly<SourceDocument>
@@ -89,23 +105,34 @@ export async function runDefinedRules(
   context: DoctorRulePackContext
 ): Promise<DoctorRulePackResult> {
   const result: DoctorRulePackResult = { diagnostics: [], skippedChecks: [], checks: [] }
-  const parseCache = new Map<Readonly<SourceDocumentBlock>, Map<string, Promise<ParsedBlock>>>()
+  const scripts: ScriptRun = { rules: { oxc: [], babel: [] }, parsers: new Map() }
   const outcomes = new Map<ExecutableRule, DoctorRuleCheck>()
   const engineGroups = new Map<RuleEngine<unknown>, ExecutableRule[]>()
   for (const rule of rules) {
-    if (rule.authored.check.kind === 'engine') {
-      const preliminary = enginePreliminaryCheck(packName, rule.definition, context)
-      if (preliminary) {
-        outcomes.set(rule, preliminary)
-        continue
-      }
-      const engine = rule.authored.check.engine
-      const group = engineGroups.get(engine)
-      if (group) group.push(rule)
-      else engineGroups.set(engine, [rule])
+    const preliminary = preliminaryCheck(packName, rule, context)
+    if (preliminary) {
+      outcomes.set(rule, preliminary)
       continue
     }
-    outcomes.set(rule, await runRule(packName, rule as ExecutableScriptRule, context, result, parseCache))
+    const check = rule.authored.check
+    if (check.kind === 'engine') {
+      const group = engineGroups.get(check.engine)
+      if (group) group.push(rule)
+      else engineGroups.set(check.engine, [rule])
+    } else {
+      scripts.rules[check.parser].push(rule as ExecutableScriptRule)
+    }
+  }
+  // Emit skips in declaration order, including those known before parsing.
+  for (const rule of rules) {
+    const check = rule.authored.check
+    if (check.kind === 'engine') continue
+    const preliminary = outcomes.get(rule)
+    if (!preliminary) {
+      outcomes.set(rule, await runRule(packName, rule as ExecutableScriptRule, context, result, scripts))
+    } else if (preliminary.status === 'unavailable') {
+      addSkip(result, rule.definition.code, { message: preliminary.reason!, reason: 'missing-capability' }, check.parser)
+    }
   }
   for (const [engine, groupedRules] of engineGroups) {
     const batch = await runEngineBatch(packName, engine, groupedRules, context)
@@ -123,13 +150,16 @@ export async function runDefinedRules(
   return result
 }
 
-function enginePreliminaryCheck(
+function preliminaryCheck(
   packName: string,
-  definition: DoctorRuleDefinition,
+  { definition, authored }: ExecutableRule,
   context: DoctorRulePackContext
 ): DoctorRuleCheck | undefined {
   if (!isDoctorRuleEnabled(definition, context.rules)) {
     return { ruleCode: definition.code, rulePack: packName, status: 'disabled' }
+  }
+  if (authored.check.kind === 'script' && context.documents?.length === 0) {
+    return { ruleCode: definition.code, rulePack: packName, status: 'not-applicable', files: 0 }
   }
   if (definition.verification && definition.verification !== 'static') {
     return {
@@ -138,6 +168,15 @@ function enginePreliminaryCheck(
       status: definition.verification,
       reason: definition.description
     }
+  }
+  if (authored.check.kind === 'script') {
+    const reason = unavailableMetadataRequirement(definition)
+      ?? unavailableCapability(authored.check)
+      ?? invalidParserOptions(authored.check)
+      ?? (context.documents === undefined
+        ? 'Source documents are unavailable; this script rule requires the current Doctor run documents.'
+        : undefined)
+    if (reason) return { ruleCode: definition.code, rulePack: packName, status: 'unavailable', reason }
   }
   return undefined
 }
@@ -260,55 +299,17 @@ async function runRule(
   rule: ExecutableScriptRule,
   packContext: DoctorRulePackContext,
   result: DoctorRulePackResult,
-  parseCache: Map<Readonly<SourceDocumentBlock>, Map<string, Promise<ParsedBlock>>>
+  scripts: ScriptRun
 ): Promise<DoctorRuleCheck> {
   const { definition, authored } = rule
-  if (!isDoctorRuleEnabled(definition, packContext.rules)) {
-    return { ruleCode: definition.code, rulePack: packName, status: 'disabled' }
-  }
-  if (packContext.documents?.length === 0) {
-    return { ruleCode: definition.code, rulePack: packName, status: 'not-applicable', files: 0 }
-  }
-  if (definition.verification && definition.verification !== 'static') {
-    return {
-      ruleCode: definition.code,
-      rulePack: packName,
-      status: definition.verification,
-      reason: definition.description
-    }
-  }
-
-  const missingMetadata = unavailableMetadataRequirement(definition)
-  if (missingMetadata) {
-    addSkip(result, definition.code, {
-      document: undefined,
-      message: missingMetadata,
-      reason: 'missing-capability'
-    }, authored.check.parser)
-    return { ruleCode: definition.code, rulePack: packName, status: 'unavailable', reason: missingMetadata }
-  }
-
-  const missingCapability = unavailableCapability(authored.check) ?? invalidParserOptions(authored.check)
-  if (missingCapability) {
-    addSkip(result, definition.code, {
-      document: undefined,
-      message: missingCapability,
-      reason: 'missing-capability'
-    }, authored.check.parser)
-    return { ruleCode: definition.code, rulePack: packName, status: 'unavailable', reason: missingCapability }
-  }
-
-  if (packContext.documents === undefined) {
-    const message = 'Source documents are unavailable; this script rule requires the current Doctor run documents.'
-    addSkip(result, definition.code, { document: undefined, message, reason: 'missing-capability' }, authored.check.parser)
-    return { ruleCode: definition.code, rulePack: packName, status: 'unavailable', reason: message }
-  }
-
   const state: RuleState = { successfulBlocks: 0, successfulFiles: new Set(), failures: [] }
-  for (const document of packContext.documents) {
-    const vueVersion = vueVersionForDocument(packContext, document.file)
-    if (!isDoctorRuleApplicable(definition, { vueVersion, assumeLatestVueVersion: false })) {
-      if (vueVersion === undefined && hasVueRequirement(definition)) {
+  const needsVue = hasVueRequirement(definition)
+  const kinds = primaryBlockKinds(definition)
+  const severity = resolveDoctorRuleSeverity(definition, packContext.rules) ?? 'warning'
+  for (const document of packContext.documents!) {
+    const vueVersion = needsVue ? vueVersionForDocument(scripts, packContext, document.file) : undefined
+    if (needsVue && !isDoctorRuleApplicable(definition, { vueVersion, assumeLatestVueVersion: false })) {
+      if (vueVersion === undefined) {
         state.failures.push({
           document,
           message: 'Vue version evidence is unavailable; rule applicability could not be determined.',
@@ -325,23 +326,19 @@ async function runRule(
       })
       continue
     }
-    const { blocks, failures } = scriptBlocks(document, definition)
+    const { blocks, failures } = scriptBlocks(document, definition, kinds)
     state.failures.push(...failures)
-    if (blocks.length > 0) {
-      const companionFailures = await allSourceBlockFailures(
-        packContext,
-        document,
-        definition,
-        authored.check,
-        parseCache
-      )
+    if (blocks.length > 0 && definition.requires?.allSourceBlocks?.length) {
+      const companionFailures = await allSourceBlockFailures(packContext, document, rule, scripts)
       if (companionFailures.length > 0) {
         state.failures.push(...companionFailures)
         continue
       }
     }
     for (const block of blocks) {
-      const parsed = await cachedParse(parseCache, document, block, authored.check)
+      const parser = parserFor(scripts, rule, document, block)
+      const exclusive = parser.lastRule === rule
+      const parsed = await cachedParse(parser, document, block, exclusive)
       if (parsed.status !== 'parsed') {
         state.failures.push({
           document,
@@ -355,12 +352,14 @@ async function runRule(
 
       const bufferedDiagnostics: DoctorRulePackResult['diagnostics'] = []
       try {
+        // Only the last consumer may mutate the parser's original tree.
+        const ast = exclusive ? parsed.ast : structuredClone(parsed.ast)
         if (authored.check.parser === 'oxc') {
-          await runOxcRule(packName, definition, authored.check, packContext, document, block, parsed.ast as OxcProgram, bufferedDiagnostics)
+          await runOxcRule(packName, definition, authored.check, severity, document, block, ast as OxcProgram, bufferedDiagnostics)
         } else {
-          await runBabelRule(packName, definition, authored.check, packContext, document, block, parsed.ast as BabelFile, bufferedDiagnostics)
+          await runBabelRule(packName, definition, authored.check, severity, document, block, ast as BabelFile, bufferedDiagnostics)
         }
-        result.diagnostics.push(...bufferedDiagnostics)
+        for (const diagnostic of bufferedDiagnostics) result.diagnostics.push(diagnostic)
         state.successfulBlocks += 1
         state.successfulFiles.add(document.file)
       } catch (error) {
@@ -397,31 +396,31 @@ async function runOxcRule(
   packName: string,
   definition: DoctorRuleDefinition,
   check: OxcScriptRuleCheck,
-  packContext: DoctorRulePackContext,
+  severity: DiagnosticSeverity,
   document: Readonly<SourceDocument>,
   block: Readonly<SourceDocumentBlock>,
-  pristineAst: OxcProgram,
+  ast: OxcProgram,
   diagnostics: DoctorRulePackResult['diagnostics']
 ): Promise<void> {
   const modules = await loadOxcModules()
-  const context = createRuleContext<OxcNode>(packName, definition, check.parser, OXC_CAPABILITIES, packContext, document, block, diagnostics)
+  const context = createRuleContext<OxcNode>(packName, definition, check.parser, OXC_CAPABILITIES, severity, document, block, diagnostics)
   const visitor = check.create(context as OxcRuleContext)
-  new modules.Visitor(visitor).visit(structuredClone(pristineAst))
+  new modules.Visitor(visitor).visit(ast)
 }
 
 async function runBabelRule(
   packName: string,
   definition: DoctorRuleDefinition,
   check: BabelScriptRuleCheck,
-  packContext: DoctorRulePackContext,
+  severity: DiagnosticSeverity,
   document: Readonly<SourceDocument>,
   block: Readonly<SourceDocumentBlock>,
-  pristineAst: BabelFile,
+  ast: BabelFile,
   diagnostics: DoctorRulePackResult['diagnostics']
 ): Promise<void> {
   const modules = await loadBabelModules()
-  const context = createRuleContext<BabelNode>(packName, definition, check.parser, BABEL_CAPABILITIES, packContext, document, block, diagnostics)
-  modules.traverse(structuredClone(pristineAst), check.create(context as BabelRuleContext))
+  const context = createRuleContext<BabelNode>(packName, definition, check.parser, BABEL_CAPABILITIES, severity, document, block, diagnostics)
+  modules.traverse(ast, check.create(context as BabelRuleContext))
 }
 
 function createRuleContext<Node extends { start?: number | null; end?: number | null }>(
@@ -429,12 +428,11 @@ function createRuleContext<Node extends { start?: number | null; end?: number | 
   definition: DoctorRuleDefinition,
   backend: 'oxc' | 'babel',
   capabilities: Readonly<ScriptBackendCapabilities>,
-  packContext: DoctorRulePackContext,
+  severity: DiagnosticSeverity,
   document: Readonly<SourceDocument>,
   block: Readonly<SourceDocumentBlock>,
   diagnostics: DoctorRulePackResult['diagnostics']
 ) {
-  const wholeBlock = { start: 0, end: block.content.length }
   return {
     backend,
     capabilities,
@@ -449,7 +447,7 @@ function createRuleContext<Node extends { start?: number | null; end?: number | 
       return block.content.slice(range.start, range.end)
     },
     report(input: RuleReportInput<Node>) {
-      const target = input.node ?? input.range ?? wholeBlock
+      const target = input.node ?? input.range ?? { start: 0, end: block.content.length }
       const location = sourceLocation(document, block, target)
       const evidence = input.evidence?.length
         ? input.evidence.map((item) => fillEvidenceLocation(item, location))
@@ -464,7 +462,7 @@ function createRuleContext<Node extends { start?: number | null; end?: number | 
           } satisfies EvidenceLocation]
       diagnostics.push({
         code: definition.code,
-        severity: input.severity ?? resolveDoctorRuleSeverity(definition, packContext.rules) ?? 'warning',
+        severity: input.severity ?? severity,
         message: input.message,
         file: document.file,
         evidence,
@@ -484,14 +482,17 @@ function createRuleContext<Node extends { start?: number | null; end?: number | 
   }
 }
 
-function scriptBlocks(document: Readonly<SourceDocument>, definition: DoctorRuleDefinition): {
+function scriptBlocks(
+  document: Readonly<SourceDocument>,
+  definition: DoctorRuleDefinition,
+  kinds: ReadonlySet<'template' | 'script' | 'script-setup'>
+): {
   blocks: Readonly<SourceDocumentBlock>[]
   failures: BlockFailure[]
 } {
   const blocks: Readonly<SourceDocumentBlock>[] = []
-  const failures: BlockFailure[] = []
-  const structuralFailures = structuralFailuresForKinds(document, primaryBlockKinds(definition))
-  if (structuralFailures.length > 0) return { blocks, failures: structuralFailures }
+  const failures = structuralFailuresForKinds(document, kinds)
+  if (failures.length > 0) return { blocks, failures }
   if (document.blocks.length === 0) {
     if (SCRIPT_LANGUAGES.has(document.language.toLowerCase()) || (document.text.length === 0 && document.errors.length > 0)) {
       failures.push({
@@ -545,7 +546,7 @@ function structuralFailuresForKinds(
   kinds: ReadonlySet<'template' | 'script' | 'script-setup'>
 ): BlockFailure[] {
   const structuralFailures = document.structuralFailures
-  if (!structuralFailures) return []
+  if (!structuralFailures?.length) return []
   return structuralFailures
     .filter((failure) => failure.block === undefined || kinds.has(failure.block))
     .map((failure): BlockFailure => ({
@@ -582,12 +583,11 @@ function matchesRequiredPrimaryBlock(
 async function allSourceBlockFailures(
   context: DoctorRulePackContext,
   document: Readonly<SourceDocument>,
-  definition: DoctorRuleDefinition,
-  check: ScriptRuleCheck,
-  parseCache: Map<Readonly<SourceDocumentBlock>, Map<string, Promise<ParsedBlock>>>
+  rule: ExecutableScriptRule,
+  scripts: ScriptRun
 ): Promise<BlockFailure[]> {
   const failures: BlockFailure[] = []
-  for (const kind of definition.requires?.allSourceBlocks ?? []) {
+  for (const kind of rule.definition.requires?.allSourceBlocks ?? []) {
     const structuralFailures = structuralFailuresForKinds(document, new Set([kind]))
     if (structuralFailures.length > 0) {
       failures.push(...structuralFailures)
@@ -641,11 +641,13 @@ async function allSourceBlockFailures(
       continue
     }
     if (kind === 'template') {
-      const templateFailure = templateCapabilityFailure(context, document, block)
+      const templateFailure = templateCapabilityFailure(scripts, context, document, block)
       if (templateFailure) failures.push(templateFailure)
       continue
     }
-    const parsed = await cachedParse(parseCache, document, block, check)
+    const parser = parserFor(scripts, rule, document, block)
+    const companionOnly = parser.lastRule === rule && !matchesRequiredPrimaryBlock(block, rule.definition)
+    const parsed = await cachedParse(parser, document, block, companionOnly)
     if (parsed.status !== 'parsed') {
       failures.push({
         document,
@@ -660,15 +662,19 @@ async function allSourceBlockFailures(
 }
 
 function templateCapabilityFailure(
+  scripts: ScriptRun,
   context: DoctorRulePackContext,
   document: Readonly<SourceDocument>,
   block: Readonly<SourceDocumentBlock>
 ): BlockFailure | undefined {
-  const fileResult = context.source.fileResults.find((candidate) => sameFile(
-    context.source.root,
-    candidate.file,
-    document.file
-  ))
+  if (!scripts.fileResults) {
+    scripts.fileResults = new Map()
+    for (const result of context.source.fileResults) {
+      const file = absoluteFile(context.source.root, result.file)
+      if (!scripts.fileResults.has(file)) scripts.fileResults.set(file, result)
+    }
+  }
+  const fileResult = scripts.fileResults.get(absoluteFile(context.source.root, document.file))
   const template = fileResult?.blocks.find((candidate) => candidate.kind === 'template')
   if (!template) {
     return {
@@ -689,10 +695,8 @@ function templateCapabilityFailure(
   }
 }
 
-function sameFile(root: string, left: string, right: string): boolean {
-  const absoluteLeft = isAbsolute(left) ? resolve(left) : resolve(root, left)
-  const absoluteRight = isAbsolute(right) ? resolve(right) : resolve(root, right)
-  return absoluteLeft === absoluteRight
+function absoluteFile(root: string, file: string): string {
+  return isAbsolute(file) ? resolve(file) : resolve(root, file)
 }
 
 function validBlockStructure(document: Readonly<SourceDocument>, block: Readonly<SourceDocumentBlock>): boolean {
@@ -704,29 +708,63 @@ function validBlockStructure(document: Readonly<SourceDocument>, block: Readonly
     && document.text.slice(block.start, block.end) === block.content
 }
 
-async function cachedParse(
-  cache: Map<Readonly<SourceDocumentBlock>, Map<string, Promise<ParsedBlock>>>,
+function parserFor(
+  scripts: ScriptRun,
+  rule: ExecutableScriptRule,
+  document: Readonly<SourceDocument>,
+  block: Readonly<SourceDocumentBlock>
+): BlockParser {
+  const backend = rule.authored.check.parser
+  const language = SCRIPT_LANGUAGES.get(block.lang.toLowerCase())!
+  const kind = block.kind === 'script' && block.attributes.setup ? 'script-setup' : 'script'
+  const sourceType = defaultSourceType(document)
+  const key = `${backend}:${language}:${sourceType}:${kind}`
+  let byRule = scripts.parsers.get(key)
+  if (!byRule) {
+    // Effective options depend on language plugins and the file's default source type.
+    byRule = new Map()
+    const byOptions = new Map<string, BlockParser>()
+    for (const candidate of scripts.rules[backend]) {
+      if (!matchesRequiredPrimaryBlock(block, candidate.definition)
+        && !candidate.definition.requires?.allSourceBlocks?.includes(kind)) continue
+      const check = candidate.authored.check
+      const options = check.parser === 'oxc'
+        ? oxcOptions(sourceType, language, check.parserOptions)
+        : babelOptions(sourceType, language, check.parserOptions)
+      const optionsKey = stableStringify(options)
+      let parser = byOptions.get(optionsKey)
+      if (parser) {
+        parser.lastRule = candidate
+      } else {
+        parser = {
+          lastRule: candidate,
+          parse: check.parser === 'oxc'
+            ? (file, source) => parseOxcBlock(file, source, options as OxcParserOptions)
+            : (file, source) => parseBabelBlock(file, source, options as BabelParserOptions),
+          cache: new Map()
+        }
+        byOptions.set(optionsKey, parser)
+      }
+      byRule.set(candidate, parser)
+    }
+    scripts.parsers.set(key, byRule)
+  }
+  return byRule.get(rule)!
+}
+
+function cachedParse(
+  parser: BlockParser,
   document: Readonly<SourceDocument>,
   block: Readonly<SourceDocumentBlock>,
-  check: ScriptRuleCheck
+  release: boolean
 ): Promise<ParsedBlock> {
-  const normalizedLanguage = SCRIPT_LANGUAGES.get(block.lang.toLowerCase())!
-  const effectiveOptions = check.parser === 'oxc'
-    ? oxcOptions(document, normalizedLanguage, check.parserOptions)
-    : babelOptions(document, normalizedLanguage, check.parserOptions)
-  const key = `${check.parser}:${stableStringify(effectiveOptions)}`
-  let byOptions = cache.get(block)
-  if (!byOptions) {
-    byOptions = new Map()
-    cache.set(block, byOptions)
+  const cached = parser.cache.get(block)
+  if (cached) {
+    if (release) parser.cache.delete(block)
+    return cached
   }
-  let parsed = byOptions.get(key)
-  if (!parsed) {
-    parsed = check.parser === 'oxc'
-      ? parseOxcBlock(document, block, effectiveOptions as OxcParserOptions)
-      : parseBabelBlock(document, block, effectiveOptions as BabelParserOptions)
-    byOptions.set(key, parsed)
-  }
+  const parsed = parser.parse(document, block)
+  if (!release) parser.cache.set(block, parsed)
   return parsed
 }
 
@@ -797,19 +835,19 @@ async function parseBabelBlock(
 }
 
 function oxcOptions(
-  document: Readonly<SourceDocument>,
+  sourceType: 'module' | 'commonjs',
   language: 'js' | 'jsx' | 'ts' | 'tsx',
   options: Omit<OxcParserOptions, 'lang'> | undefined
 ): OxcParserOptions {
   return {
-    sourceType: defaultSourceType(document),
+    sourceType,
     ...options,
     lang: language
   }
 }
 
 function babelOptions(
-  document: Readonly<SourceDocument>,
+  sourceType: 'module' | 'commonjs',
   language: 'js' | 'jsx' | 'ts' | 'tsx',
   options: SafeBabelParserOptions | undefined
 ): BabelParserOptions {
@@ -817,7 +855,7 @@ function babelOptions(
   if ((language === 'ts' || language === 'tsx') && !hasBabelPlugin(plugins, 'typescript')) plugins.push('typescript')
   if ((language === 'jsx' || language === 'tsx') && !hasBabelPlugin(plugins, 'jsx')) plugins.push('jsx')
   return {
-    sourceType: defaultSourceType(document),
+    sourceType,
     ...options,
     plugins
   }
@@ -878,18 +916,20 @@ function unavailableMetadataRequirement(
   return undefined
 }
 
-function vueVersionForDocument(context: DoctorRulePackContext, file: string): string | undefined {
-  const absoluteFile = isAbsolute(file) ? resolve(file) : resolve(context.inventory.root, file)
-  const owner = context.projectContext?.packages
-    .filter((packageContext) => packageContext.targetFiles.some((target) => {
-      const absoluteTarget = isAbsolute(target) ? resolve(target) : resolve(packageContext.root, target)
-      return absoluteTarget === absoluteFile
-    }))
-    .sort((left, right) => right.root.length - left.root.length)[0]
-  if (owner) {
-    return owner.inventory.vue?.installedVersion ?? owner.inventory.vue?.declaredVersion
+function vueVersionForDocument(scripts: ScriptRun, context: DoctorRulePackContext, file: string): string | undefined {
+  if (!scripts.owners) {
+    scripts.owners = new Map()
+    for (const candidate of context.projectContext?.packages ?? []) {
+      for (const target of candidate.targetFiles) {
+        const path = absoluteFile(candidate.root, target)
+        const owner = scripts.owners.get(path)
+        if (!owner || candidate.root.length > owner.root.length) scripts.owners.set(path, candidate)
+      }
+    }
   }
-  return context.inventory.vue?.installedVersion ?? context.inventory.vue?.declaredVersion
+  const owner = scripts.owners.size ? scripts.owners.get(absoluteFile(context.inventory.root, file)) : undefined
+  const { vue } = owner ? owner.inventory : context.inventory
+  return vue?.installedVersion ?? vue?.declaredVersion
 }
 
 function addSkip(

@@ -2,7 +2,9 @@ import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { describe, expect, test } from 'vitest'
-import { analyzeSourceText, parseVueSource, scanVueSourceUsage } from './index.js'
+import { parse as parseDescriptor, parseCache } from '@vue/compiler-sfc'
+import { extractDoctorSuppressions } from './suppression.js'
+import { analyzeProjectModuleContext, analyzeSourceText, parseVueSource, scanVueSourceUsage, VueScriptHandoff } from './index.js'
 
 async function projectWithFile(content: string) {
   const root = await mkdtemp(join(tmpdir(), 'vue-doctor-sfc-'))
@@ -12,6 +14,150 @@ async function projectWithFile(content: string) {
 }
 
 describe('independent Vue SFC block analysis', () => {
+  test('discards transient descriptors without evicting a host parse of the same source', () => {
+    const file = 'HostOwned.vue'
+    const source = '<template><div /></template>'
+    const options = { filename: file, sourceMap: false, ignoreEmpty: false }
+    const host = parseDescriptor(source, options)
+    const handoff = new VueScriptHandoff()
+    for (let i = 0; i < 8; i++) {
+      const revision = i ? `${source}<!-- vue-doctor-disable-line example -- edit ${i} -->` : source
+      analyzeProjectModuleContext(file, revision, { scriptHandoff: handoff })
+      expect(parseVueSource(revision, file, handoff).blocks[0]?.status).toBe('available')
+      extractDoctorSuppressions(file, revision)
+    }
+    expect([...parseCache.values()].filter(item => item.descriptor.filename === file)).toEqual([host])
+    expect(parseDescriptor(source, options)).toBe(host)
+  })
+
+  test.each([
+    '<Panel class="a   b" fooBar="yes" disabled :userId="row.id" @click="save"><button>{{ label }}</button></Panel>',
+    '<Panel v-if="ok" v-model="state.value" :count="1 + 2"><Child v-html="html" /></Panel>',
+    '<Panel v-for="(ok, i) in rows" :key="i" :active="ok"><Child :item="ok" /></Panel>',
+    '<Panel @change="0" @save="save(row)" />',
+    '<Panel @change="(v: number) => save(v)" @input="x => x" />',
+    '<Panel v-for="row in rows" :value="row as Row" @click.stop="save(row)"><template #item="{ id }"><Child :id="id" /></template></Panel>',
+    '<Panel :active="ok" @click.stop="save(ok); log($event)" id="after" @update:value="v => save(v)" />',
+    '<Panel v-for="({ value: ok }, i) in rows" :key="i" @click="save(ok)"><Child :value="ok" /></Panel>',
+    '<Panel><template #row="{ value: ok }"><Child :value="ok" @change="save(ok)" /></template></Panel>',
+    '<Panel v-for="row in rows" :id="row.id"><template #default="{ value }">{{ value }}</template></Panel>',
+    '<Panel :id="row.id | format" title="a &amp; b"/>',
+    '<Panel :active="ok && ready || fallback" @click.stop="ok && save()">{{ ok || ready }}</Panel>',
+    '<Panel :value="ok || row.id | format" />',
+    '<Panel :active="ok &amp;&amp; ready" />',
+    '<!-- hidden | & --><Panel v-if="ok"><!----><Child /></Panel><!-- between --><Panel v-else />',
+    '<button><!-- ignored -->Label</button>',
+    '<!-- <table> &amp; | --><Panel title="a &&amp; b" />',
+    '<Panel v-for="row in rows" :active="ok && row.enabled"><!-- hidden --><template #item="{ id }"><Child :id="id || row.id" /></template></Panel>',
+    '<Panel v-if="ready && ok"><!-- gap --></br></Panel>',
+    '<!--><Panel />',
+    '<!---><Panel />',
+    '<!-- outer <!-- nested --><Panel />'
+  ])('matches compiler and full-parser usage for %s', markup => {
+    const source = `<script setup>const ok = true</script>\r\n<template>\r\n  ${markup}\r\n</template>`
+    const file = 'Panel.vue'
+    const options = { includeNativeElements: true, resolveConstants: true }
+    const full = analyzeSourceText(file, source, options)
+    const fast = analyzeSourceText(file, source, options, parseVueSource(source, file, undefined, 'syntax-only'))
+    expect(fast.components).toEqual(full.components)
+    expect(fast.fileResult).toEqual(full.fileResult)
+  })
+
+  test('preserves mixed template facts, scoped names and original coordinates on the syntax-only path', () => {
+    const file = 'Mixed.vue'
+    const source = `<script setup lang="ts">
+import Panel from 'ui'
+const label = 'outer'
+function save(value: string) { console.log(value) }
+</script>\r\n<template>
+  <Panel :label="label" :value="row?.value" :count="1.5" :hint="'a &amp; b'" @change="save" />
+  <Panel v-for="label in labels" :label="label" :value="row as Row" @change="(v: string) => save(v)" />
+  <Panel v-slot="{ item }"><Panel :label="item.name" :active="true" /></Panel>
+  <Panel :value="items[0].label | display(unit)" v-if="!busy" :[field]="!!active">{{ row.name }} {{ count }}</Panel>
+</template>`
+    const options = { resolveConstants: true, includeNativeElements: true }
+    const full = analyzeSourceText(file, source, options)
+    const fast = analyzeSourceText(file, source, options, parseVueSource(source, file, undefined, 'syntax-only'))
+    expect(fast.fileResult).toEqual(full.fileResult)
+    expect(fast.preparedDocument).toEqual(full.preparedDocument)
+    expect(fast.components).toEqual(full.components)
+    expect(fast.components[0]?.loc).toEqual({ line: 7, column: 3 })
+    expect(fast.components[0]?.props.find(prop => prop.name === 'label')?.staticEvidence?.value).toBe('outer')
+    expect(fast.components[1]?.props.find(prop => prop.name === 'label')?.staticEvidence?.value).not.toBe('outer')
+    expect(fast.components[1]?.props.find(prop => prop.name === 'value')?.expression).toBe('row as Row')
+    expect(fast.components.at(-1)?.props[0]?.expression).toBe('items[0].label | display(unit)')
+  })
+
+  test.each([
+    ['format&lt;Row&gt;(row)', 'CallExpression'],
+    ['row as Row', 'TSAsExpression'],
+    ['rows.map(item => item.id)', 'CallExpression'],
+    ['ready ? rows[0] : null', 'ConditionalExpression']
+  ])('preserves template expression grammar for %s', (expression, expected) => {
+    const source = `<template><Panel :value="${expression}" /></template>`
+    const parsed = parseVueSource(source, 'Panel.vue', undefined, 'syntax-only')
+    expect(parsed.templateAst).toHaveProperty(
+      'templateBody.children.0.startTag.attributes.0.value.expression.type', expected
+    )
+  })
+
+  test.each(['class', 'row.', 'value as', 'a +', 'rows.map(x => )', 'format&lt;T&gt;('])('keeps template error details for %s', expression => {
+    const file = 'Broken.vue'
+    const source = `<script setup>const ok = true</script>
+<template><Panel :ok="ok" :value="${expression}" /></template>`
+    const full = parseVueSource(source, file)
+    const fast = parseVueSource(source, file, undefined, 'syntax-only')
+    expect(full.blocks[0]?.status).toBe('failed')
+    expect(fast.blocks).toEqual(full.blocks)
+    expect(fast.document).toEqual(full.document)
+  })
+
+  test('matches the exact graph snapshot and preserves setup diagnostics after a same-length edit', () => {
+    const file = 'Panel.vue'
+    const source = '<template><div /></template>\r\n<script setup lang="ts">\r\nconst x = 1\r\n</script>'
+    const handoff = new VueScriptHandoff()
+    analyzeProjectModuleContext(file, source, { scriptHandoff: handoff })
+    const changed = source.replace('x = 1', 'x = ;')
+    const parsed = parseVueSource(changed, file, handoff)
+    expect(parsed.document.errors).toEqual([{ message: expect.any(String), line: 3, column: 11 }])
+    expect(parsed.blocks[0]?.status).toBe('available')
+    analyzeProjectModuleContext(file, changed, { scriptHandoff: handoff })
+    expect(parseVueSource(changed, file, handoff).document).toEqual(parsed.document)
+  })
+
+  test('graph-only ranges preserve inline app IDs and keys-only globs across SFC blocks', () => {
+    const source = `<template><div /></template>\r\n<script lang="ts">
+import { createApp } from 'vue'
+import App from './App.vue'
+createApp(App).mount('#app')
+</script><script setup lang="ts">
+const keys = Object.keys(import.meta.glob('./pages/*.vue'))
+</script>`
+    const graph = analyzeProjectModuleContext('Page.vue', source)
+    expect(graph.applications[0]?.appLocalName).toBe(`inline-${source.indexOf('createApp(App)')}`)
+    expect(graph.globImports).toBeUndefined()
+    const scriptHandoff = new VueScriptHandoff()
+    expect(analyzeProjectModuleContext('Page.vue', source, { scriptHandoff })).toEqual(graph)
+    expect(parseVueSource(source, 'Page.vue', scriptHandoff).scriptPrograms)
+      .toEqual(parseVueSource(source, 'Page.vue').scriptPrograms)
+  })
+
+  test('uses the setup block offset when the preceding script cannot be parsed', () => {
+    const source = `<script lang="ts">const invalid: = 1</script>
+<template><div /></template>
+<script setup lang="ts">
+import { createApp } from 'vue'
+import App from './App.vue'
+createApp(App).mount('#app')
+const keys = Object.keys(import.meta.glob('./pages/*.vue'))
+</script>`
+    const graph = analyzeProjectModuleContext('Entry.vue', source)
+    expect(graph.errors).toHaveLength(1)
+    expect(graph.applications[0]?.appLocalName).toBe(`inline-${source.indexOf('createApp(App)')}`)
+    expect(graph.globImports).toBeUndefined()
+    expect(graph).toEqual(analyzeProjectModuleContext('Entry.vue', source, { scriptHandoff: new VueScriptHandoff() }))
+  })
+
   test('marks absent script separately from available template', async () => {
     const root = await projectWithFile('<template><FixtureButton /></template>\n')
 

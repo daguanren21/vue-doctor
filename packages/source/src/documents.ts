@@ -69,6 +69,7 @@ export function createSourceDocument(
   if (['js', 'ts', 'jsx', 'tsx', 'mjs', 'cjs', 'mts', 'cts'].includes(language)) {
     try {
       tsParser.parse(text, {
+        lib: [],
         filePath: file,
         sourceType: 'module',
         ecmaVersion: 'latest',

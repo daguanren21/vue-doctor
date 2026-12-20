@@ -27,9 +27,11 @@ export default defineConfig({
       '@daguanren21/vue-doctor-rule-pack-component-library': new URL('./packages/rule-pack-component-library/src/index.ts', import.meta.url).pathname,
       '@daguanren21/vue-doctor-rule-pack-vue/rules': new URL('./packages/rule-pack-vue/src/rules.ts', import.meta.url).pathname,
       '@daguanren21/vue-doctor-rule-pack-vue': new URL('./packages/rule-pack-vue/src/index.ts', import.meta.url).pathname,
+      '@daguanren21/vue-doctor-runner/report-policy': new URL('./packages/runner/src/report-policy.ts', import.meta.url).pathname,
       '@daguanren21/vue-doctor-runner': new URL('./packages/runner/src/index.ts', import.meta.url).pathname,
       '@daguanren21/vue-doctor-rules': new URL('./packages/rules/src/index.ts', import.meta.url).pathname,
       '@daguanren21/vue-doctor-source': new URL('./packages/source/src/index.ts', import.meta.url).pathname,
+      '@daguanren21/vue-doctor-unplugin/session': new URL('./packages/unplugin/src/session.ts', import.meta.url).pathname,
       '@daguanren21/vue-doctor-unplugin': new URL('./packages/unplugin/src/index.ts', import.meta.url).pathname,
       '@daguanren21/vue-doctor-vite': new URL('./packages/vite/src/index.ts', import.meta.url).pathname
     }

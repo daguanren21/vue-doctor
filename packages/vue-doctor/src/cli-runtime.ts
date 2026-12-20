@@ -4,20 +4,17 @@ import { dirname, isAbsolute, relative, resolve } from 'node:path'
 import { format } from 'node:util'
 import { cac } from 'cac'
 import packageJson from '../package.json' with { type: 'json' }
-import type { Diagnostic, DoctorConfig, DoctorReport, DoctorRuleDefinition, DoctorRunOptions, EvidenceLocation } from '@daguanren21/vue-doctor-core'
-import { shouldFailDoctorRun } from '@daguanren21/vue-doctor-core'
+import type { Diagnostic, DoctorConfig, DoctorReport, DoctorRuleDefinition, DoctorRunOptions, EvidenceLocation, ReportSummary } from '@daguanren21/vue-doctor-core'
 import type { InspectorReportStore } from '@daguanren21/vue-doctor-inspector/store'
 import type { startVueDoctorMcpServer } from '@daguanren21/vue-doctor-inspector/mcp'
 import type { DiagnosticReference } from '@daguanren21/vue-doctor-diagnostic-reference'
-import { createDoctorAnalysisSession, resolveDoctorRuleCatalogs, runDoctor, summarizeDoctorReport } from '@daguanren21/vue-doctor-runner'
+import type { runDoctor } from '@daguanren21/vue-doctor-runner'
+import { summarizeDoctorReport } from '@daguanren21/vue-doctor-runner/report-policy'
+import { createInspectorRefresh, type HostDoctorAnalysisSession } from '@daguanren21/vue-doctor-unplugin/session'
 import { startInspectorServer } from './inspect.js'
 import { resolveChangedFiles } from './changed-files.js'
 import { installGithubActionsWorkflow } from './ci.js'
-import {
-  detectAvailableSkillAgents,
-  installVueDoctorSkill,
-  listSupportedSkillAgents
-} from './install-skill.js'
+import type { InspectorServerOptions } from './inspect-server.js'
 
 export interface CliIO {
   cwd: string
@@ -29,20 +26,23 @@ export interface CliIO {
 export interface CliServices {
   runDoctor: typeof runDoctor
   startInspector: typeof startInspectorServer
-  createAnalysisSession?: (options: DoctorRunOptions) => {
-    run(): Promise<DoctorReport>
-    invalidate(pathOrPaths?: string | readonly string[]): void
-    close(): Promise<void>
-  }
+  createAnalysisSession?: (options: DoctorRunOptions) => HostDoctorAnalysisSession
   startMcp?: typeof startVueDoctorMcpServer
   waitForMcpShutdown?: () => Promise<void>
 }
 
-const startMcpServer: typeof startVueDoctorMcpServer = async options => (await import('@daguanren21/vue-doctor-inspector/mcp')).startVueDoctorMcpServer(options)
+// Dispatch only the requested backend: help/version must work without loading parsers or agents.
+const commandModules = {
+  scan: () => import('@daguanren21/vue-doctor-runner'),
+  gate: () => import('@daguanren21/vue-doctor-core'),
+  install: () => import('./install-skill.js'),
+  mcp: () => import('@daguanren21/vue-doctor-inspector/mcp')
+}
 
-const defaultServices: CliServices = { runDoctor, startInspector: startInspectorServer,
-  createAnalysisSession: createDoctorAnalysisSession,
-  startMcp: startMcpServer }
+async function loadScanServices(): Promise<CliServices> {
+  const { runDoctor, createDoctorAnalysisSession } = await commandModules.scan()
+  return { runDoctor, createAnalysisSession: createDoctorAnalysisSession, startInspector: startInspectorServer }
+}
 
 type CliOptions = {
   json?: boolean
@@ -70,12 +70,19 @@ type CliRuleReference = DiagnosticReference & Pick<
 export async function runCli(
   argv: string[] = process.argv.slice(2),
   io: CliIO = defaultIO(),
-  services: CliServices = defaultServices
+  services?: CliServices
 ): Promise<number> {
-  let ownedInspectSession: ReturnType<NonNullable<CliServices['createAnalysisSession']>> | undefined
+  let ownedInspectSession: HostDoctorAnalysisSession | undefined
   let inspectorOwnsSession = false
   let inspectorWatcher: FSWatcher | undefined
-  let watcherClosed = false
+  const closeInspectSession = async () => {
+    const session = ownedInspectSession
+    ownedInspectSession = undefined
+    const watcher = inspectorWatcher
+    inspectorWatcher = undefined
+    watcher?.close()
+    await session?.close()
+  }
   const cli = cac('vue-doctor')
   cli.version(packageJson.version)
   cli.usage('[root] [options]')
@@ -121,15 +128,15 @@ export async function runCli(
     }
 
     if (parsed.args[0] === 'ci') {
-      return runCiCommand(parsed.args.slice(1).map(String), options, io)
+      return await runCiCommand(parsed.args.slice(1).map(String), options, io)
     }
 
     if (parsed.args[0] === 'install') {
-      return runInstallCommand(parsed.args.slice(1).map(String), options, io)
+      return await runInstallCommand(parsed.args.slice(1).map(String), options, io)
     }
 
     if (parsed.args[0] === 'mcp') {
-      return await runMcpCommand(parsed.args.slice(1).map(String), options, io, services)
+      return await runMcpCommand(parsed.args.slice(1).map(String), options, io, services ?? await loadScanServices())
     }
 
     const root = resolve(io.cwd, String(parsed.args[0] ?? '.'))
@@ -166,6 +173,8 @@ export async function runCli(
         gateConfig = config
       }
     }
+    services ??= await loadScanServices()
+    const { shouldFailDoctorRun } = await commandModules.gate()
     const scanStarted = performance.now()
     if (io.isTTY && !options.json) io.stderr(`Scanning ${root}${options.scope ? ` (${options.scope})` : ''}...\n`)
     if (options.inspect && services.createAnalysisSession) {
@@ -187,36 +196,35 @@ export async function runCli(
 
     if (options.inspect) {
       const session = ownedInspectSession
+      const inspectorOptions: InspectorServerOptions = { report, open: true }
       if (session) {
-        try {
-          inspectorWatcher = watch(root, { recursive: true }, (_event, filename) => {
-            if (!watcherClosed) session.invalidate(filename ? resolve(root, filename.toString()) : undefined)
-          })
-          inspectorWatcher.on('error', (error) => {
-            inspectorWatcher?.close()
-            io.stderr(`Inspector file watching unavailable: ${error.message}\n`)
-          })
-        } catch (error) {
+        const refresh = createInspectorRefresh(session, () => inspectorWatcher !== undefined)
+        const onWatchError = (error: unknown) => {
+          const watcher = inspectorWatcher
+          inspectorWatcher = undefined
+          watcher?.close()
           io.stderr(`Inspector file watching unavailable: ${error instanceof Error ? error.message : String(error)}\n`)
         }
+        try {
+          inspectorWatcher = watch(root, { recursive: true }, (_event, filename) => {
+            if (inspectorWatcher) refresh.invalidate(filename ? resolve(root, filename.toString()) : undefined)
+          })
+          inspectorWatcher.on('error', onWatchError)
+          inspectorWatcher.on('close', () => { inspectorWatcher = undefined })
+        } catch (error) {
+          onWatchError(error)
+        }
+        inspectorOptions.getReport = refresh.getReport
+        inspectorOptions.run = refresh.run
+        inspectorOptions.onClose = closeInspectSession
       }
-      const inspector = await services.startInspector({ report, open: true,
-        ...(session ? { getReport: () => session.run(), run: () => {
-          session.invalidate()
-          return session.run()
-        }, onClose: async () => {
-          watcherClosed = true
-          inspectorWatcher?.close()
-          await session.close()
-        } } : {})
-      })
+      const inspector = await services.startInspector(inspectorOptions)
       inspectorOwnsSession = true
       const inspectorMessage = `Inspector: ${inspector.url}\n`
       if (options.json) io.stderr(inspectorMessage)
       else io.stdout(inspectorMessage)
     }
 
-    const summary = summarizeDoctorReport(report)
     const failed = shouldFailDoctorRun({
       diagnostics: report.diagnostics,
       coverageStatus: report.coverage.status,
@@ -227,15 +235,11 @@ export async function runCli(
       || gateConfig.failOnIncompleteCoverage === true
     )
     if (!options.json && !options.jsonOut && gateEnabled) {
-      io.stdout(formatGateLine(summary, failed))
+      io.stdout(formatGateLine(summarizeDoctorReport(report), failed))
     }
     return failed ? 1 : 0
   } catch (error) {
-    if (!inspectorOwnsSession) {
-      watcherClosed = true
-      inspectorWatcher?.close()
-      await ownedInspectSession?.close()
-    }
+    if (!inspectorOwnsSession) await closeInspectSession()
     io.stderr(`${error instanceof Error ? error.message : String(error)}\n`)
     return 1
   }
@@ -247,9 +251,8 @@ async function runMcpCommand(
   io: CliIO,
   services: CliServices
 ): Promise<number> {
+  const createSession = services.createAnalysisSession ?? (await commandModules.scan()).createDoctorAnalysisSession
   const restoreConsole = redirectMcpConsole(io)
-  const createSession = services.createAnalysisSession ?? createDoctorAnalysisSession
-  const startMcp = services.startMcp ?? startMcpServer
   const shutdownLatch = services.waitForMcpShutdown ? undefined : createMcpShutdownLatch()
   const shutdown = services.waitForMcpShutdown?.() ?? shutdownLatch!.promise
   const root = resolve(io.cwd, String(args[0] ?? '.'))
@@ -272,6 +275,7 @@ async function runMcpCommand(
         return activeSession.run()
       }
     })
+    const startMcp = services.startMcp ?? (await commandModules.mcp()).startVueDoctorMcpServer
     server = await startMcp({ store })
     await shutdown
     return 0
@@ -346,14 +350,7 @@ function createMcpShutdownLatch(): { promise: Promise<void>; dispose(): void } {
 }
 
 async function runInstallCommand(args: string[], options: CliOptions, io: CliIO): Promise<number> {
-  const subcommand = args[0] ?? 'skill'
-  if (subcommand !== 'skill' && subcommand !== undefined) {
-    // allow `vue-doctor install` with no subcommand
-  }
-  if (args[0] && !['skill', 'agents'].includes(args[0]) && !args[0].startsWith('-')) {
-    // `vue-doctor install claude-code` convenience
-  }
-
+  const { detectAvailableSkillAgents, installVueDoctorSkill, listSupportedSkillAgents } = await commandModules.install()
   if (args[0] === 'agents') {
     const supported = listSupportedSkillAgents()
     const detected = await detectAvailableSkillAgents()
@@ -453,6 +450,7 @@ async function runCiCommand(args: string[], options: CliOptions, io: CliIO): Pro
 }
 
 async function runRulesCommand(args: string[], io: CliIO, options: CliOptions): Promise<number> {
+  const { resolveDoctorRuleCatalogs } = await commandModules.scan()
   const catalogs = await resolveDoctorRuleCatalogs({
     root: io.cwd,
     configFile: options.config,
@@ -750,7 +748,7 @@ function getCoverageLibraries(report: DoctorReport): DoctorReport['coverage']['c
 }
 
 function formatGateLine(
-  summary: ReturnType<typeof summarizeDoctorReport>,
+  summary: ReportSummary,
   failed: boolean
 ): string {
   if (failed) {
