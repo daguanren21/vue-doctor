@@ -36,6 +36,19 @@ export async function readVueDoctorCache(
   }
 }
 
+// Share only in-flight creation. A later scan may find the directory deleted.
+const creatingDirectories = new Map<string, Promise<string | undefined>>()
+
+function ensureCacheDirectory(directory: string) {
+  const pending = creatingDirectories.get(directory)
+  if (pending) return pending
+  const creation = mkdir(directory, { recursive: true }).finally(() => {
+    creatingDirectories.delete(directory)
+  })
+  creatingDirectories.set(directory, creation)
+  return creation
+}
+
 export async function writeVueDoctorCache(
   namespace: string,
   key: string,
@@ -49,8 +62,15 @@ export async function writeVueDoctorCache(
   if (isVueDoctorCacheDisabled() && !cacheDirectory) return
   const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`
   try {
-    await mkdir(dirname(path), { recursive: true })
-    await writeFile(temporaryPath, value)
+    // The namespace normally exists. Avoid a metadata operation per entry,
+    // but recover if the cache was cleared between scans.
+    try {
+      await writeFile(temporaryPath, value)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      await ensureCacheDirectory(dirname(path))
+      await writeFile(temporaryPath, value)
+    }
     await rename(temporaryPath, path)
   } catch (error) {
     await removeCacheFile(temporaryPath)

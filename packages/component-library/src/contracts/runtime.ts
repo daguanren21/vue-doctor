@@ -1,9 +1,10 @@
 import { createRequire } from 'node:module'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { basename, dirname, extname, join, relative } from 'node:path'
 import { readFile, realpath } from 'node:fs/promises'
-import { babelParse, type SFCDescriptor, type SFCScriptBlock } from '@vue/compiler-sfc'
-import { API } from 'typescript-native/unstable/sync'
+import { babelParse, type SFCDescriptor, type SFCParseResult, type SFCScriptBlock } from '@vue/compiler-sfc'
+import { API, type Snapshot } from 'typescript-native/unstable/sync'
 import {
   isCallExpression,
   isArrowFunction,
@@ -73,6 +74,9 @@ const vnodeFactories = new Set([
 ])
 const maxAttributeProvenanceDepth = 64
 
+// Only the compiler's DOM declarations are shared. Package snapshots and native handles never escape.
+let domCache: { path: string; hash: string; attributes: Map<string, string[]> } | undefined
+
 interface AttributeBagEvidence {
   excludedAttributes: Set<string>
 }
@@ -121,14 +125,19 @@ export async function readRuntimeFallthrough(
     ...candidates.filter(({ compiledRuntime }) => compiledRuntime).map(({ file }) => file.path),
     ...(domPath ? [domPath] : [])
   ]
-  const api = new API({ cwd: packageRoot })
-  let snapshot: ReturnType<API['updateSnapshot']> | undefined
+  let api: API | undefined
+  let snapshot: Snapshot | undefined
+  function sourceFileFor(path: string) {
+    if (!snapshot) {
+      api = new API({ cwd: packageRoot })
+      snapshot = api.updateSnapshot({ openFiles })
+    }
+    return snapshot.getDefaultProjectForFile(path)?.program.getSourceFile(path)
+  }
 
   try {
-    snapshot = api.updateSnapshot({ openFiles })
-    const nativeAttributes = domPath
-      ? readNativeAttributes(getSourceFile(snapshot, domPath))
-      : new Map<string, string[]>()
+    const nativeAttributes = domPath ? await loadNativeAttributes(domPath, sourceFileFor) : new Map<string, string[]>()
+    const sfcEvidenceByDescriptor = new WeakMap<SFCDescriptor, SfcRuntimeEvidence>()
     const components = new Map<string, FallthroughContract>()
     const props = new Map<string, Map<string, PropContract>>()
     const events = new Map<string, Map<string, EventContract>>()
@@ -161,7 +170,9 @@ export async function readRuntimeFallthrough(
       }
       if (extname(file.path) === '.vue') {
         const fallbackName = toPascalCase(basename(file.path, '.vue'))
-        const sfcEvidence = await readSfcEvidence(text, file.path, nativeAttributes, readInteractions)
+        const parsed = parseRuntimeSfc(text, file.path)
+        const sfcEvidence = await readSfcEvidence(parsed, file.path, nativeAttributes, readInteractions)
+        sfcEvidenceByDescriptor.set(parsed.descriptor, sfcEvidence)
         const name = sfcEvidence.name ?? fallbackName
         if (sfcEvidence.problem) {
           problems.push({ message: sfcEvidence.problem, path: file.path })
@@ -205,7 +216,7 @@ export async function readRuntimeFallthrough(
         }
       }
       if (!compiledRuntime) continue
-      const sourceFile = getSourceFile(snapshot, file.path)
+      const sourceFile = sourceFileFor(file.path)
       if (!sourceFile) {
         problems.push({ message: 'TypeScript could not parse the runtime component artifact.', path: file.path })
         continue
@@ -263,7 +274,9 @@ export async function readRuntimeFallthrough(
       const file = filesByPath.get(component.file)
       if (!file) continue
       const sfc = component.descriptor
-        ? await readSfcEvidence(await readFile(file.path, 'utf8'), file.path, nativeAttributes, readInteractions)
+        ? sfcEvidenceByDescriptor.get(component.descriptor) ?? await readSfcEvidence(
+            { descriptor: component.descriptor, errors: [] }, file.path, nativeAttributes, readInteractions
+          )
         : undefined
       const explicitName = component.name && nameIdentities.get(component.name)?.size === 1 ? component.name : undefined
       const name = explicitName ?? exports.find(name => name !== 'default')
@@ -276,7 +289,7 @@ export async function readRuntimeFallthrough(
       if (component.descriptor?.scriptSetup && sfc) {
         for (const [name, prop] of sfc.props) publicProps.set(name, prop)
       }
-      const sourceFile = !sfc ? getSourceFile(snapshot, file.path) : undefined
+      const sourceFile = !sfc ? sourceFileFor(file.path) : undefined
       const compiledNames = sourceFile ? findComponentNames(sourceFile) : []
       const publicFallthrough = sfc?.fallthrough ?? (sourceFile && compiledNames.length === 1
         && compiledNames[0] === name ? findFallthrough(sourceFile, nativeAttributes) : undefined)
@@ -318,7 +331,7 @@ export async function readRuntimeFallthrough(
     try {
       snapshot?.dispose()
     } finally {
-      api.close()
+      api?.close()
     }
   }
 }
@@ -393,12 +406,11 @@ interface SfcRuntimeEvidence {
 }
 
 async function readSfcEvidence(
-  source: string,
+  { descriptor, errors }: SFCParseResult,
   file: string,
   nativeAttributes: Map<string, string[]>,
   readInteractions: Pick<RuntimeInteractionReader, 'readSfc' | 'compileSfc'>
 ): Promise<SfcRuntimeEvidence> {
-  const { descriptor, errors } = parseRuntimeSfc(source, file)
   if (errors.length > 0) {
     return {
       slots: new Map(),
@@ -1000,7 +1012,7 @@ function createSfcTarget(
         kind: 'element',
         name: node.tag,
         file,
-        supportedAttributes: nativeAttributes.get(node.tag)
+        supportedAttributes: nativeAttributes.get(node.tag)?.slice()
       }
     : { kind: 'component', name: node.tag, file }
 }
@@ -1013,11 +1025,18 @@ function toPascalCase(name: string): string {
     .join('')
 }
 
-function getSourceFile(
-  snapshot: ReturnType<API['updateSnapshot']>,
-  path: string
-): SourceFile | undefined {
-  return snapshot.getDefaultProjectForFile(path)?.program.getSourceFile(path)
+async function loadNativeAttributes(path: string, sourceFileFor: (file: string) => SourceFile | undefined) {
+  const cached = domCache
+  if (cached?.path === path) {
+    const bytes = await readFile(path).catch(() => undefined)
+    if (bytes && createHash('sha256').update(bytes).digest('hex') === cached.hash) return cached.attributes
+  }
+  const source = sourceFileFor(path)
+  const attributes = readNativeAttributes(source)
+  if (source && attributes.size) {
+    domCache = { path, hash: createHash('sha256').update(source.text).digest('hex'), attributes }
+  }
+  return attributes
 }
 
 function findComponentNames(sourceFile: SourceFile): string[] {
@@ -1252,7 +1271,7 @@ function readVNodeTarget(
       kind: 'element',
       name: argument.text,
       file: sourceFile.fileName,
-      supportedAttributes: nativeAttributes.get(argument.text)
+      supportedAttributes: nativeAttributes.get(argument.text)?.slice()
     }
   }
 

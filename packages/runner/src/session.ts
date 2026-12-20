@@ -1,4 +1,5 @@
 import { resolve } from 'node:path'
+import type { ComponentCheckCache } from './component-checks.js'
 import type { DoctorReport, DoctorRunOptions } from '@daguanren21/vue-doctor-core'
 import {
   DoctorSourceWorkspace,
@@ -9,6 +10,7 @@ import {
 export interface DoctorRunGenerationContext {
   generation: number
   sourceWorkspace: DoctorSourceWorkspace
+  componentChecks?: ComponentCheckCache
   recordPhase?: (name: DoctorAnalysisPhase, milliseconds: number, rssBytes: number) => void
 }
 
@@ -57,12 +59,13 @@ export interface DoctorAnalysisSessionStats {
   peakRssBytes: number
   lastRun?: DoctorAnalysisRunStats
   source: DoctorSourceWorkspaceStats
+  componentChecks: { hits: number; misses: number }
 }
 
 export interface DoctorAnalysisSession {
   /** Deduplicates only callers observing the same still-running generation. */
   run(): Promise<DoctorReport>
-  /** Starts a new generation and removes matching reusable facts. */
+  /** Start a new generation. Omit paths for a cold scan, or pass [] to retain content-keyed facts. */
   invalidate(pathOrPaths?: string | readonly string[]): void
   /** The latest completed report only when it belongs to the current generation. */
   getLatestReport(): DoctorReport | undefined
@@ -81,7 +84,11 @@ export function createDoctorAnalysisSession(
   const workspace = services.sourceWorkspace
     ?? new DoctorSourceWorkspace(services.sourceWorkspaceOptions)
   const runGeneration = services.runGeneration ?? defaultRunGeneration
+  const injectedProducer = Boolean(services.runGeneration || services.sourceWorkspace || services.sourceWorkspaceOptions?.createPool)
   const inFlight = new Map<number, Promise<DoctorReport>>()
+  const componentChecks: ComponentCheckCache | undefined = workspace.retainFacts
+    ? { files: new WeakMap(), hits: 0, misses: 0 }
+    : undefined
   let generation = 0
   let runsStarted = 0
   let runsCompleted = 0
@@ -109,6 +116,7 @@ export function createDoctorAnalysisSession(
         .then(() => runGeneration(boundOptions, {
           generation: currentGeneration,
           sourceWorkspace: workspace,
+          componentChecks,
           recordPhase(name, milliseconds, rssBytes) {
             runPhases[name] = (runPhases[name] ?? 0) + milliseconds
             runPeakRssBytes = Math.max(runPeakRssBytes, rssBytes)
@@ -119,9 +127,18 @@ export function createDoctorAnalysisSession(
           doctorRunMilliseconds += performance.now() - startedAt
           peakRssBytes = Math.max(peakRssBytes, process.memoryUsage().rss)
           runsCompleted += 1
-          const immutableReport = deepFreeze(structuredClone(report))
+          // Built-in runs own their report. Detach objects supplied by extensions,
+          // project ESLint or injected producers before freezing a published snapshot.
+          const needsCopy = injectedProducer || report.rulePacks || report.ruleCatalogs
+          const immutableReport = deepFreeze(needsCopy ? structuredClone(report) : report)
           if (!closed && generation === currentGeneration) {
-            latest = { generation: currentGeneration, report: structuredClone(immutableReport) }
+            // Only an owned, complete pass can retire prior facts. A shared
+            // workspace or custom producer may have a different target set.
+            if (workspace.retainFacts && !services.sourceWorkspace && !services.runGeneration) {
+              workspace.pruneUnusedFacts()
+            }
+            // Reports are serializable data. Keep the frozen snapshot; getLatestReport clones on read.
+            latest = { generation: currentGeneration, report: immutableReport }
             lastRun = {
               generation: currentGeneration,
               totalMilliseconds: performance.now() - startedAt,
@@ -147,9 +164,14 @@ export function createDoctorAnalysisSession(
       generation += 1
       latest = undefined
       if (pathOrPaths === undefined) {
+        if (componentChecks) {
+          componentChecks.files = new WeakMap()
+          componentChecks.sortedSkips = undefined
+        }
         workspace.invalidate()
         return
       }
+      if (typeof pathOrPaths !== 'string' && pathOrPaths.length === 0) return
       const paths = (typeof pathOrPaths === 'string' ? [pathOrPaths] : pathOrPaths)
         .map((path) => resolve(root, path))
       workspace.invalidate(paths)
@@ -167,6 +189,7 @@ export function createDoctorAnalysisSession(
         runsStarted,
         runsCompleted,
         runsFailed,
+        componentChecks: { hits: componentChecks?.hits ?? 0, misses: componentChecks?.misses ?? 0 },
         inFlightRuns: inFlight.size,
         ...(latest?.generation === generation ? { latestGeneration: generation } : {}),
         phaseMilliseconds: {
@@ -185,6 +208,10 @@ export function createDoctorAnalysisSession(
       latest = undefined
       closePromise = (async () => {
         await Promise.allSettled([...inFlight.values()])
+        if (componentChecks) {
+          componentChecks.files = new WeakMap()
+          componentChecks.sortedSkips = undefined
+        }
         await workspace.close()
       })()
       return closePromise
@@ -238,6 +265,10 @@ function assertOpen(closed: boolean): void {
 function deepFreeze<T>(value: T): T {
   if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value
   Object.freeze(value)
-  for (const item of Object.values(value as Record<string, unknown>)) deepFreeze(item)
+  if (Array.isArray(value)) {
+    for (const item of value) deepFreeze(item)
+  } else {
+    for (const key in value) if (Object.hasOwn(value, key)) deepFreeze(value[key])
+  }
   return value
 }

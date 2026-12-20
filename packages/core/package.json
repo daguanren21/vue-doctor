@@ -25,7 +25,6 @@
     }
   },
   "dependencies": {
-    "@daguanren21/vue-doctor-source": "workspace:*",
     "jiti": "2.7.0",
     "semver": "7.8.6"
   },

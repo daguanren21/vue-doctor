@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
+import { createVueDoctorCacheKey } from '@daguanren21/vue-doctor-core'
 import type { ComponentLibraryEvidence } from '../types.js'
 import {
   createContractCacheKey,
@@ -54,20 +55,28 @@ interface ContractReaders {
 }
 
 export async function extractComponentLibraryContracts(
-  evidence: ComponentLibraryEvidence
+  evidence: ComponentLibraryEvidence,
+  requestedNames?: ReadonlySet<string>
 ): Promise<ComponentContractMap> {
-  const cacheKey = await createContractCacheKey(evidence)
-  if (!cacheKey) return (await extractUncachedContracts(evidence)).contracts
+  // Runtime forwarding can reach components not mentioned in the consumer's templates.
+  const names = evidence.runtime === false && evidence.artifacts.declarationEntries.length > 0 && requestedNames?.size
+    ? new Set(requestedNames) : undefined
+  const fullKey = await createContractCacheKey(evidence)
+  if (!fullKey) return (await extractUncachedContracts(evidence, names)).contracts
+  const cacheKey = names
+    ? createVueDoctorCacheKey(['contract-selection-v1', fullKey, JSON.stringify([...names].sort())])
+    : fullKey
 
   const existing = contractExtractions.get(cacheKey)
   if (existing) return cloneContractMap((await existing).contracts)
 
   const extraction = (async () => {
-    const cached = await readContractCache(cacheKey, evidence.cacheDirectory)
+    const cached = await readContractCache(fullKey, evidence.cacheDirectory)
+      ?? (names ? await readContractCache(cacheKey, evidence.cacheDirectory) : undefined)
     if (cached) {
       return { contracts: cached, cacheInputs: emptyDeclarationCacheInputs() }
     }
-    const result = await extractUncachedContracts(evidence)
+    const result = await extractUncachedContracts(evidence, names)
     await writeContractCache(cacheKey, result.contracts, result.cacheInputs, evidence.cacheDirectory)
     return result
   })()
@@ -83,11 +92,18 @@ export async function extractComponentLibraryContracts(
 }
 
 async function extractUncachedContracts(
-  evidence: ComponentLibraryEvidence
+  evidence: ComponentLibraryEvidence,
+  names?: ReadonlySet<string>
 ): Promise<ContractExtraction> {
+  const metadata = readMetadataContracts(evidence)
   return extractComponentLibraryContractsWithReadersInternal(evidence, {
-    readMetadata: readMetadataContracts,
-    readDeclarations: readTypeScriptContractsWithCacheInputs,
+    readMetadata: () => metadata,
+    readDeclarations: names
+      ? async () => {
+          const maps = await metadata.catch(() => undefined)
+          return readTypeScriptContractsWithCacheInputs(evidence, maps ? { names, metadata: maps } : undefined)
+        }
+      : readTypeScriptContractsWithCacheInputs,
     ...(evidence.runtime === false ? {} : { readRuntime: readRuntimeFallthrough })
   })
 }

@@ -116,6 +116,25 @@ describe('structured package import references', () => {
     ]))
   })
 
+  test('resolves component registrations after collecting later local loaders', () => {
+    const program = {
+      body: [
+        {
+          type: 'Property', key: { type: 'Identifier', name: 'components' },
+          value: { type: 'ObjectExpression', properties: [{
+            type: 'Property', key: { type: 'Identifier', name: 'Panel' },
+            value: { type: 'Identifier', name: 'LazyPanel' }
+          }] }
+        },
+        {
+          type: 'VariableDeclarator', id: { type: 'Identifier', name: 'LazyPanel' },
+          init: { type: 'ImportExpression', source: { type: 'Literal', value: './Panel.vue' } }
+        }
+      ]
+    }
+    expect(collectDirectImportOrigins(program).get('Panel')).toEqual({ kind: 'local-import' })
+  })
+
   test('propagates package origins through Options API aliases', () => {
     const program = {
       body: [

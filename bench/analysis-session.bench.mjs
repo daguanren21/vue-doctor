@@ -4,8 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createDoctorAnalysisSession } from '../packages/vue-doctor/dist/index.mjs'
 import { defineRule, defineRules, oxcRule } from '../packages/vue-doctor/dist/rules.mjs'
+import { assertEquivalent, checkSessionBudget, measureRefreshes, sessionBudget } from './session-budget.mjs'
 
-const count = Number(process.env.VUE_DOCTOR_SESSION_BENCH_FILES ?? 600)
+const check = process.argv.includes('--check')
+const count = Number(process.env.VUE_DOCTOR_SESSION_BENCH_FILES ?? sessionBudget.fileCount)
+if (check) assert.equal(count, sessionBudget.fileCount, 'Session checks require the baseline file count')
 assert(Number.isInteger(count) && count >= 512, 'Session benchmark requires at least 512 SFCs.')
 const fixture = await mkdtemp(join(tmpdir(), 'vue-doctor-session-bench-'))
 const originalEnvironment = Object.fromEntries(['VUE_DOCTOR_CACHE_DIR', 'VUE_DOCTOR_DISABLE_CACHE',
@@ -15,6 +18,7 @@ delete process.env.VUE_DOCTOR_DISABLE_CACHE
 delete process.env.VUE_DOCTOR_PARALLEL_THRESHOLD
 delete process.env.VUE_DOCTOR_PARALLEL_MIN_BYTES
 const rows = []
+const originalProps = 'export interface ButtonProps { label?: string }\n'
 let session
 
 try {
@@ -29,7 +33,7 @@ try {
     json(join(library, 'package.json'), { name: 'example-ui', version: '1.0.0', types: './index.d.ts' }),
     writeFile(join(library, 'index.d.ts'), "export { ExampleButton } from './components/Button'\n"),
     writeFile(join(library, 'components/Button.d.ts'), "import type { ButtonProps } from './Props'\nexport declare const ExampleButton: { new(): { $props: ButtonProps } }\n"),
-    writeFile(join(library, 'components/Props.d.ts'), 'export interface ButtonProps { label?: string }\n'),
+    writeFile(join(library, 'components/Props.d.ts'), originalProps),
     writeFile(join(source, 'main.ts'), "import { createApp } from 'vue'\nimport App from './Component0.vue'\ncreateApp(App).mount('#app')\n")
   ])
   const padding = 'fixture padding '.repeat(160)
@@ -65,17 +69,24 @@ const label = 'Button ${index}'
   const options = { root, scope: 'src', config: { gitAttribution: false, rulePacks: [custom] } }
   session = createDoctorAnalysisSession(options)
   const cold = await measure('cold: declarations + custom rules + default parallel', () => session.run())
+  assert.equal(cold.coverage.source.scannedFileCount, count + 1)
+  assert.equal(cold.coverage.source.failedFiles.length, 0)
+  assert.equal(rows[0].delta.parseCount, count + 1, 'Cold run must parse the entire fixture')
   assert.equal(cold.diagnostics.filter(item => item.code === 'benchmark/label-declaration').length, count,
     'Custom rule must execute once for every fixture component.')
   assert.equal(session.getStats().source.workerPoolStarts, 1, 'Default parallel branch did not start a worker pool.')
   assert.equal(session.getStats().source.workerFallbacks, 0, 'Worker failed; this is not a parallel measurement.')
+  const refresh = check ? await measureRefreshes(session, cold) : undefined
   const warm = await measure('warm: completed run is revalidated', () => session.run())
-  assert.deepEqual(warm.diagnostics, cold.diagnostics)
+  assertEquivalent(warm, cold, 'Warm session')
+  assert.equal(rows.at(-1).delta.parseCount, 0, 'Unchanged files must stay warm')
 
   const changedFile = join(source, 'Component0.vue')
   await writeFile(changedFile, contents[0].replace('label="Button 0"', ':label="42"'))
   session.invalidate(changedFile)
   const edited = await measure('single source edit', () => session.run())
+  const editParses = rows.at(-1).delta.parseCount
+  assert.equal(editParses, 1, 'A single source edit must reparse exactly one file')
   assert(edited.diagnostics.some(item => item.code === 'component-prop-type-mismatch'))
 
   const beforeConcurrent = session.getStats().runsStarted
@@ -91,22 +102,35 @@ const label = 'Button ${index}'
   // Force an uncached serial read of the same facts to verify execution equivalence.
   process.env.VUE_DOCTOR_DISABLE_CACHE = '1'
   process.env.VUE_DOCTOR_PARALLEL_THRESHOLD = String(count + 10)
-  const serialSession = createDoctorAnalysisSession(options)
-  try {
-    const serial = await measure('serial equivalence (fresh parser)', () => serialSession.run(), serialSession)
-    assert.deepEqual(serial.diagnostics, declarationEdit.diagnostics)
-  } finally { await serialSession.close() }
+  await compareFresh(declarationEdit, 'Changed declaration', options, true)
+  if (check) {
+    // Restore earlier fixture states only after timing them. Each reference
+    // uses a fresh session, with the disk cache and parallel parsing still off.
+    await writeFile(join(library, 'components/Props.d.ts'), originalProps)
+    await compareFresh(edited, 'Single edit', options)
+    await writeFile(changedFile, contents[0])
+    await compareFresh(cold, 'Cold parallel scan', options)
+  }
   assert.equal(session.getStats().source.workerPoolStarts, startsBefore)
   const stats = session.getStats()
+  assert.equal(stats.source.workerFallbacks, 0)
   await session.close()
   assert.equal(session.getStats().source.factCacheEntries, 0)
   const metrics = { fileCount: count, sourceBytes: contents.reduce((bytes, text) => bytes + Buffer.byteLength(text), 0),
-    rows, stats, processPeakRssKiB: process.resourceUsage().maxRSS }
+    rows, stats, refresh, processPeakRssKiB: process.resourceUsage().maxRSS }
   console.table(rows.map(({ name, durationMs, observedRssBytes, delta }) => ({ name,
     durationMs: durationMs.toFixed(2), observedRssMiB: (observedRssBytes / 1024 / 1024).toFixed(1),
     parses: delta.parseCount, factHits: delta.factCacheHits, runs: delta.runsStarted })))
-  console.log(JSON.stringify(metrics, null, 2))
   if (process.env.VUE_DOCTOR_SESSION_BENCH_JSON) await json(process.env.VUE_DOCTOR_SESSION_BENCH_JSON, metrics)
+  if (check) {
+    const summary = {
+      benchmark: 'analysis-session', files: count, coldMs: rows[0].durationMs,
+      samples: refresh.samples.length, refreshP50Ms: refresh.refreshP50Ms, refreshP95Ms: refresh.refreshP95Ms,
+      peakRssMiB: metrics.processPeakRssKiB / 1024, editParses
+    }
+    console.log(JSON.stringify(summary))
+    checkSessionBudget(summary.benchmark, summary)
+  } else console.log(JSON.stringify(metrics, null, 2))
 } finally {
   await session?.close()
   for (const [key, value] of Object.entries(originalEnvironment)) {
@@ -114,6 +138,18 @@ const label = 'Button ${index}'
     else process.env[key] = value
   }
   await rm(fixture, { recursive: true, force: true })
+}
+
+async function compareFresh(expected, scenario, options, timed = false) {
+  const reference = createDoctorAnalysisSession(options)
+  try {
+    const report = timed
+      ? await measure('serial equivalence (fresh parser)', () => reference.run(), reference)
+      : await reference.run()
+    assert.equal(reference.getStats().source.parseCount, count + 1)
+    assert.equal(reference.getStats().source.workerPoolStarts, 0)
+    assertEquivalent(report, expected, `${scenario} vs fresh serial analysis`)
+  } finally { await reference.close() }
 }
 
 async function measure(name, run, statsSource = session) {

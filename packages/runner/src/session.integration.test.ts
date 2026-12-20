@@ -64,6 +64,123 @@ describe('real Doctor analysis sessions', () => {
     }
   })
 
+  test('invalid bytes never poison a valid cached source with identical decoded text', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'vue-doctor-cached-encoding-'))
+    const session = createDoctorAnalysisSession({ root, config: { gitAttribution: false, eslint: { mode: 'off' } } })
+    try {
+      const file = join(root, 'App.vue')
+      const valid = '<template><span>�</span></template>'
+      await writeFile(file, valid)
+      const first = await session.run()
+      expect(first.coverage.source.status).toBe('complete')
+      await writeFile(file, Buffer.concat([Buffer.from('<template><span>'), Buffer.from([255]), Buffer.from('</span></template>')]))
+      expect((await session.run()).coverage.source.failedFiles).toContainEqual(
+        expect.objectContaining({ file, message: expect.stringContaining('UTF-8') })
+      )
+      await writeFile(file, valid)
+      expect((await session.run()).coverage.source).toEqual(first.coverage.source)
+      expect(session.getStats().source.factCacheHits).toBe(2)
+    } finally {
+      await session.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('shares each verified target read within a run but not across unannounced edits or read failures', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'vue-doctor-snapshot-'))
+    const src = join(root, 'src')
+    const file = join(src, 'App.vue')
+    await mkdir(src)
+    await writeJson(join(root, 'package.json'), { dependencies: { vue: '3.5.39' } })
+    await writeFile(join(src, 'main.ts'), `import { createApp } from 'vue'; import App from './App.vue'; createApp(App).mount('#app')`)
+    await writeFile(file, '<template><div /></template>')
+    await writeFile(join(src, 'View.vue'), '<template><div /></template>')
+    let reads = 0
+    const session = createDoctorAnalysisSession({
+      root, files: [file], config: { gitAttribution: false, eslint: { mode: 'off' } }
+    }, { sourceWorkspaceOptions: {
+      readSource: async path => {
+        if (path !== file) throw new Error('Unexpected non-target read')
+        reads++
+        if (reads === 2) throw new Error('Unavailable snapshot')
+        return reads === 1
+          ? `<script setup>import View from './View.vue'</script><template><View /></template>`
+          : '<template><div /></template>'
+      }
+    } })
+    try {
+      const first = await session.run()
+      expect(first.projectContext?.files).toContain(join(src, 'View.vue'))
+      expect(first.coverage.source.scannedFileCount).toBe(1)
+      const missing = await session.run()
+      expect(missing.coverage.source.failedFiles).toContainEqual(expect.objectContaining({ file }))
+      expect(missing.projectContext?.issues).toContainEqual(expect.objectContaining({ file, code: 'entry-parse-failed' }))
+      const edited = await session.run()
+      expect(edited.projectContext?.files).not.toContain(join(src, 'View.vue'))
+      expect(edited.coverage.source.failedFiles).toEqual([])
+      expect(reads).toBe(3)
+    } finally {
+      await session.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('refresh reuses unchanged facts, detects unannounced edits and still supports cold scans', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'vue-doctor-refresh-'))
+    const session = createDoctorAnalysisSession({ root, config: { gitAttribution: false, eslint: { mode: 'off' } } })
+    try {
+      await writeJson(join(root, 'package.json'), {})
+      const file = join(root, 'App.vue')
+      await writeFile(file, '<script setup>const x = 1</script>')
+      await writeFile(join(root, 'Other.vue'), '<template><div /></template>')
+      await session.run()
+      session.invalidate([])
+      expect(session.getLatestReport()).toBeUndefined()
+      await writeFile(file, '<script setup>const x = ;</script>')
+      expect((await session.run()).coverage.source.status).toBe('partial')
+      expect(session.getStats()).toMatchObject({ generation: 1, source: { sourceReads: 4, parseCount: 3 } })
+      session.invalidate()
+      expect((await session.run()).coverage.source.status).toBe('partial')
+      expect(session.getStats().source.parseCount).toBe(5)
+    } finally {
+      await session.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('retires superseded and deleted file facts without path hints or losing unchanged hits', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'vue-doctor-revisions-'))
+    const session = createDoctorAnalysisSession({
+      root, config: { gitAttribution: false, eslint: { mode: 'off' }, rules: { 'vue-security-restrict-v-html': 'error' } }
+    })
+    try {
+      await writeJson(join(root, 'package.json'), { dependencies: { vue: '3.5.39' } })
+      await writeFile(join(root, 'main.ts'), `import './App.vue'`)
+      const file = join(root, 'App.vue')
+      await writeFile(file, '<template><div v-html="text" /></template>')
+      const first = await session.run()
+      const initial = session.getStats().source
+      for (let i = 0; i < 6; i++) {
+        await writeFile(file, `<template><div>${i}</div></template>`)
+        if (i % 2) session.invalidate([])
+        const edited = await session.run()
+        expect(edited.diagnostics.some(item => item.code === 'vue-security-restrict-v-html')).toBe(false)
+        expect(session.getStats().source.factCacheEntries).toBe(initial.factCacheEntries)
+      }
+      expect(session.getStats().source.parseCount).toBe(initial.parseCount + 6)
+      expect(first.diagnostics.some(item => item.code === 'vue-security-restrict-v-html')).toBe(true)
+      await rm(file)
+      await session.run()
+      expect(session.getStats().source.factCacheEntries).toBe(initial.factCacheEntries - 2)
+      await writeFile(file, '<template><div>5</div></template>')
+      await session.run()
+      expect(session.getStats().source.parseCount).toBe(initial.parseCount + 7)
+    } finally {
+      await session.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test('reloads executable config and changed source on every completed run', async () => {
     const root = await mkdtemp(join(tmpdir(), 'vue-doctor-real-session-'))
     await mkdir(join(root, 'src'), { recursive: true })
@@ -135,8 +252,23 @@ import { ExampleButton } from 'example-ui'
 </script><template><ExampleButton ghost /></template>`)
     const session = createDoctorAnalysisSession({ root, config: { gitAttribution: false } })
 
+    const other = join(root, 'src/Other.vue')
+    const template = `<script setup>import { ExampleButton } from 'example-ui'</script><template><ExampleButton /></template>`
+    await writeFile(other, template)
     const before = await session.run()
-    expect(before.diagnostics.some((item) => item.code === 'component-prop-required-missing')).toBe(true)
+    expect(before.diagnostics.filter(item => item.code === 'component-prop-required-missing')).toHaveLength(2)
+    expect(session.getStats().componentChecks).toEqual({ hits: 0, misses: 2 })
+    const single = await runDoctor({ root, config: { gitAttribution: false } })
+    expect(Object.isFrozen(single)).toBe(true)
+    expect(single).toEqual(before)
+    const warm = await session.run()
+    expect(warm).toEqual(before)
+    expect(session.getStats().componentChecks).toEqual({ hits: 2, misses: 2 })
+    await writeFile(other, template.replace('Button />', 'Button required="ok" />'))
+    const edited = await session.run()
+    expect(edited.diagnostics.filter(item => item.code === 'component-prop-required-missing').map(item => item.file))
+      .toEqual([join(root, 'src/App.vue')])
+    expect(session.getStats().componentChecks).toEqual({ hits: 3, misses: 3 })
     await writeFile(declaration, `export declare const ExampleButton: {
   new(): { $props: { required?: string } }
 }\n`)
@@ -144,6 +276,12 @@ import { ExampleButton } from 'example-ui'
     const after = await session.run()
 
     expect(after.diagnostics.some((item) => item.code === 'component-prop-required-missing')).toBe(false)
+    expect(session.getStats().componentChecks).toEqual({ hits: 3, misses: 5 })
+    session.invalidate()
+    const cold = await session.run()
+    expect(cold.checks).toEqual(after.checks)
+    expect(cold.skippedChecks).toEqual(after.skippedChecks)
+    expect(session.getStats().componentChecks).toEqual({ hits: 3, misses: 7 })
     await session.close()
   })
 

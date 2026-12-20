@@ -165,6 +165,61 @@ export declare const Button: {
     })
   })
 
+  test('materializes independent payloads for shared listener signatures and component aliases', async () => {
+    const evidence = await createDeclarationFixture({
+      'es/index.d.ts': `
+type Listener = (...args: [value: string, index?: number]) => void
+export declare class One { $props: { onChange?: Listener; onInput?: Listener } }
+export { One as Two }
+`
+    })
+    const { components } = await readTypeScriptContracts(evidence)
+    const first = components.get('One')!.events.entries
+    first.get('change')!.signatures[0]!.parameters[0]!.name = 'mutated'
+    const expected = [{ minArity: 1, maxArity: 2, parameters: [{ name: 'value' }, { name: 'index' }] }]
+    expect(first.get('input')?.signatures).toMatchObject(expected)
+    expect(components.get('Two')?.events.entries.get('change')?.signatures).toMatchObject(expected)
+  })
+
+  test('keeps repeated native prop types independent across components', async () => {
+    const evidence = await createDeclarationFixture({
+      'es/index.d.ts': `
+interface Shared { value: 'first' | 'second' }
+export declare class One { $props: Shared }
+export declare class Two { $props: Shared }
+`
+    })
+    const { components } = await readTypeScriptContracts(evidence)
+    const first = components.get('One')!.props.entries.get('value')!.types!
+    first[0]!.value = 'changed'
+    first.pop()
+    expect(components.get('Two')?.props.entries.get('value')?.types).toEqual([
+      { kind: 'literal', value: 'first' }, { kind: 'literal', value: 'second' }
+    ])
+  })
+
+  test('keeps empty rest tuples zero-arity without losing sibling declarations', async () => {
+    const evidence = await createDeclarationFixture({
+      'es/index.d.ts': `
+export declare class Picker {
+  $props: { onClear?: (...args: []) => void }
+  $emit: {
+    (event: 'close', ...args: []): void
+    (event: 'change', value: string, ...args: []): void
+  }
+}
+export declare class Button { $props: { label: string } }
+`
+    })
+    const { components } = await readTypeScriptContracts(evidence)
+    const events = components.get('Picker')!.events.entries
+    for (const name of ['clear', 'close']) {
+      expect(events.get(name)?.signatures).toEqual([{ parameters: [], minArity: 0, maxArity: 0 }])
+    }
+    expect(events.get('change')?.signatures).toMatchObject([{ minArity: 1, maxArity: 1 }])
+    expect(components.get('Button')?.props.entries.has('label')).toBe(true)
+  })
+
   test('expands tuple rest payloads and represents unbounded rest arity', async () => {
     const evidence = await createDeclarationFixture({
       'es/index.d.ts': `

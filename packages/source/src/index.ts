@@ -1,5 +1,12 @@
-export { parseVueSource } from './sfc.js'
-export { analyzeSourceText, scanVueSourceUsage } from './scan.js'
+import { parseCache } from '@vue/compiler-sfc'
+
+/** Only the dedicated source worker owns its compiler cache, never the consuming Vite host. */
+export function clearWorkerSfcCache(): void {
+  parseCache.clear()
+}
+
+export { parseVueSource, VueScriptHandoff } from './sfc.js'
+export { analyzeParsedModule, analyzeSourceText, analyzeVueProfiles, scanVueSourceUsage } from './scan.js'
 export { discoverSourceFiles, listSourceFiles } from './files.js'
 export { discoverTargetFiles } from './targets.js'
 export { analyzeProjectModuleContext, collectVueApplications } from './plugins.js'

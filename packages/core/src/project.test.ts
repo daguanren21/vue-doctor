@@ -255,6 +255,15 @@ describe('project inventory', () => {
     })
   })
 
+  test('isolates repeated range lookups and does not reuse a version across invalid ranges', () => {
+    const version = core.resolveVueVersion('^2.7.16')!
+    version.major = 3
+    expect(core.resolveVueVersion('^2.7.16')).toEqual({ major: 2, minor: 7, patch: 16 })
+    expect(core.resolveVueVersion('workspace:*')).toBeUndefined()
+    expect(core.resolveVueVersion('workspace:*')).toBeUndefined()
+    expect(core.resolveVueVersion('3.5.39')?.major).toBe(3)
+  })
+
   test('classifies only Vue 2.7 and Vue 3 as supported frameworks', () => {
     expect(classifyVueFramework('2.7.16')).toBe('vue2.7')
     expect(classifyVueFramework('^3.5.0')).toBe('vue3')

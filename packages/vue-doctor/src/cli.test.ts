@@ -241,6 +241,23 @@ import { ExampleButton } from 'example-ui'
 }
 
 describe('vue-doctor CLI', () => {
+  test('help and version work without the analyzer or installer dependencies', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'vue-doctor-cli-light-'))
+    try {
+      const pkg = dirname(createRequire(import.meta.url).resolve('../package.json'))
+      await cp(join(pkg, 'dist'), join(root, 'dist'), { recursive: true })
+      await mkdir(join(root, 'node_modules'))
+      await symlink(join(pkg, 'node_modules/cac'), join(root, 'node_modules/cac'), 'junction')
+      for (const flag of ['--version', '--help']) {
+        const result = spawnSync(process.execPath, [join(root, 'dist/cli.mjs'), flag], { cwd: root, encoding: 'utf8' })
+        expect(result.status, result.stderr).toBe(0)
+        expect(result.stdout).toContain(flag === '--help' ? '--fail-on-incomplete-coverage' : 'vue-doctor/')
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test.each([{ nodeFlags: [] }, { nodeFlags: ['--preserve-symlinks-main'] }])('runs an isolated pnpm-style executable and enforces its coverage gate with Node flags $nodeFlags', async ({ nodeFlags }) => {
     const root = await createProject()
     try {
@@ -331,7 +348,7 @@ describe('vue-doctor CLI', () => {
     expect(stdout).toEqual([])
     expect(stderr.join('')).toContain('provider log 1')
     expect(stderr.join('')).toContain('provider log 2')
-    expect(invalidate).toHaveBeenCalledOnce()
+    expect(invalidate.mock.calls).toEqual([[]])
     expect(events).toEqual(['shutdown:armed', 'mcp:start', 'mcp:stop', 'session:close'])
   })
 

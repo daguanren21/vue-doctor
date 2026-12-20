@@ -4,7 +4,7 @@ import {
   type Diagnostic,
   type ResolvedVueVersion
 } from '@daguanren21/vue-doctor-core'
-import type { ParsedVueSource } from '@daguanren21/vue-doctor-source'
+import type { ParsedVueSource, ScriptBindingFacts } from '@daguanren21/vue-doctor-source'
 import { isHTMLTag, isSVGTag } from '@vue/shared'
 import { getVueRuleDefinition, resolveVueRuleSeverity } from './rules.js'
 import {
@@ -26,6 +26,8 @@ export type { VueAutoImportBinding } from './vue-bindings.js'
 export interface DiagnoseVueSourceOptions {
   file: string
   parsed: ParsedVueSource
+  /** Same-pass facts in scriptPrograms order. Omit when diagnosing an edited AST. */
+  scriptBindingFacts?: readonly ScriptBindingFacts[]
   /** Original SFC source text. Required for text-span rules (lifecycle/watch cleanup). */
   source?: string
   /** Installed Vue version used to gate version-specific diagnostics. Defaults to current Vue 3. */
@@ -155,8 +157,8 @@ type Node = {
 class TrackedBindings {
   private readonly declarations = new Map<string, Node[]>()
 
-  get size(): number {
-    return [...this.declarations.values()].reduce((total, values) => total + values.length, 0)
+  get empty(): boolean {
+    return this.declarations.size === 0
   }
 
   add(declaration: Node | undefined): void {
@@ -172,13 +174,15 @@ class TrackedBindings {
 
   resolve(reference: Node | undefined): Node | undefined {
     if (reference?.type !== 'Identifier' || !reference.name) return undefined
-    return (this.declarations.get(reference.name) ?? []).find(
-      (declaration) => isSameLexicalBinding(declaration, reference)
-    )
+    const declarations = this.declarations.get(reference.name)
+    if (!declarations) return undefined
+    for (const declaration of declarations) {
+      if (isSameLexicalBinding(declaration, reference)) return declaration
+    }
   }
 
-  values(): Node[] {
-    return [...this.declarations.values()].flat()
+  *values(): IterableIterator<Node> {
+    for (const declarations of this.declarations.values()) yield* declarations
   }
 }
 
@@ -240,8 +244,11 @@ export function diagnoseVueSource(options: DiagnoseVueSourceOptions): Diagnostic
     diagnoseSlotIssues(templateRoot, options.file, diagnostics)
   }
 
-  for (const program of options.parsed.scriptPrograms as Node[]) {
-    registerVueBindingContext(program, source, options.autoImports)
+  let hasResources = false
+  for (const [index, program] of (options.parsed.scriptPrograms as Node[]).entries()) {
+    // Rebuild per diagnosis: callers can edit a parsed AST or change auto-imports.
+    const order = registerVueBindingContext(program, source, options.autoImports, options.scriptBindingFacts?.[index])
+    programOrder.set(program, order as Node[])
     collectScriptBindings(program, scriptBindings)
     const programPropBindings = findDefinePropsBindings(program)
     const programDestructuredProps = findDestructuredDefineProps(program)
@@ -252,7 +259,7 @@ export function diagnoseVueSource(options: DiagnoseVueSourceOptions): Diagnostic
       if (binding.name) destructuredProps.add(binding.name)
     }
     for (const name of findDeclaredOptionProps(program)) optionPropNames.add(name)
-    diagnoseScriptProgram(
+    const resources = diagnoseScriptProgram(
       program,
       options.file,
       diagnostics,
@@ -263,6 +270,7 @@ export function diagnoseVueSource(options: DiagnoseVueSourceOptions): Diagnostic
       programDestructuredProps,
       resolvedVueVersion
     )
+    if (resources) hasResources = true
   }
 
   if (templateRoot) {
@@ -273,9 +281,10 @@ export function diagnoseVueSource(options: DiagnoseVueSourceOptions): Diagnostic
     })
   }
 
-  if (source) {
+  if (source && hasResources) {
     diagnoseLifecycleCleanup(options.parsed.scriptPrograms as Node[], source, options.file, diagnostics)
   }
+  for (const program of options.parsed.scriptPrograms as Node[]) programOrder.delete(program)
 
   return diagnostics.filter((diagnostic) => isVueRuleAvailable(
     diagnostic.code,
@@ -725,12 +734,11 @@ function diagnoseScriptProgram(
   diagnostics: Diagnostic[],
   source: string,
   templateRefs: Set<string>,
-  optionPropNames: Set<string>,
+  propNames: Set<string>,
   propBindings: TrackedBindings,
   destructuredDefineProps: TrackedBindings,
   vueVersion: ResolvedVueVersion | undefined
-): void {
-  const propNames = optionPropNames.size > 0 ? optionPropNames : findDeclaredOptionProps(program)
+): boolean {
   const refAnalysis = findRefBindings(program)
   const refBindings = refAnalysis.names
   const definePropsNames = new Map<string, Node>()
@@ -743,111 +751,81 @@ function diagnoseScriptProgram(
     registrations: new Set()
   }
   let hasDefineModel = false
+  let hasToRaw = false
+  let provideCount = 0
+  let hasResources = false
+  let hasSetupApi = false
+  const vue27 = isVue27Runtime(vueVersion)
 
   visitScript(program, (node) => {
-    if (isVueCall(node, 'defineModel')) hasDefineModel = true
-    collectDefinePropsNames(node, definePropsNames)
-    collectDefineEmitNames(node, defineEmitNames)
+    const type = node.type
+    const call = type === 'CallExpression'
+    const api = call ? vueCallName(node) : undefined
+    if (api && (SETUP_CONTEXT_API_NAMES.has(api) || api === 'resolveComponent' || api === 'resolveDirective')) hasSetupApi = true
+    if (!hasResources && (call || type === 'NewExpression') && longLivedResourceKind(node)) hasResources = true
+    if (api === 'defineModel') hasDefineModel = true
+    if (api === 'toRaw') hasToRaw = true
+    if (api === 'provide') provideCount++
+    if (api === 'defineProps') collectDefinePropsNames(node, definePropsNames)
+    if (api === 'defineEmits') collectDefineEmitNames(node, defineEmitNames)
 
-    diagnosePropMutation(node, file, diagnostics, propNames, propBindings, destructuredDefineProps)
-    diagnoseSetupPropsDestructure(node, file, diagnostics, source)
-    diagnoseRefAsOperand(node, file, diagnostics, refBindings)
-    diagnoseDefinePropsWatchGetter(node, file, diagnostics, destructuredDefineProps)
-    diagnoseWatcherSideEffectCleanup(node, file, diagnostics, source)
-    diagnoseWatchDerivedState(node, file, diagnostics, refBindings, refAnalysis.writeCounts, source)
-    diagnoseWatchReactiveProperty(
-      node,
-      file,
-      diagnostics,
-      refAnalysis.reactiveNames,
-      propBindings,
-      refBindings
-    )
-    diagnoseWatchSelfMutation(node, file, diagnostics, refBindings, source, vueVersion)
-    diagnoseWatchAsyncStaleWrite(
-      node,
-      file,
-      diagnostics,
-      refBindings,
-      refAnalysis.writeCounts,
-      source,
-      vueVersion
-    )
-    diagnosePostFlushDomWatch(node, file, diagnostics, source)
-    diagnoseAsyncWatchEffectAfterAwait(node, file, diagnostics, source)
-    diagnoseOnWatcherCleanupAfterAwait(node, file, diagnostics, source)
-    diagnoseMutationInOnUpdated(node, file, diagnostics, source)
-    diagnoseShallowRefNestedMutation(
-      node,
-      file,
-      diagnostics,
-      refAnalysis.shallowNames,
-      refAnalysis.triggeredShallowRefs
-    )
-    diagnoseReactiveReassignment(node, file, diagnostics, refAnalysis.reactiveNames)
-    diagnoseReadonlyMutation(
-      node,
-      file,
-      diagnostics,
-      refAnalysis.readonlyNames,
-      refAnalysis.shallowReadonlyNames
-    )
-    diagnoseShallowReactiveNestedMutation(
-      node,
-      file,
-      diagnostics,
-      refAnalysis.shallowReactiveNames
-    )
-    diagnoseCustomRefContract(node, file, diagnostics, source)
-    diagnoseToRefsPlainObject(node, file, diagnostics)
-    diagnoseVersionedWatchOptions(node, file, diagnostics, source, vueVersion)
-    diagnoseVersionedVueApi(node, file, diagnostics, vueVersion)
-    diagnoseVue2ReactiveTarget(node, file, diagnostics, vueVersion)
-    diagnoseVue2ReadonlyTarget(node, file, diagnostics, vueVersion)
-    diagnoseComputedGetter(node, file, diagnostics, refAnalysis)
-    diagnoseComputedReadonlyWrite(
-      node,
-      file,
-      diagnostics,
-      refAnalysis.computedReadonlyNames,
-      refAnalysis.templateRefBindings
-    )
-    diagnoseEffectScopeState(
-      node,
-      file,
-      diagnostics,
-      refAnalysis.effectScopeNames,
-      inactiveEffectScopes,
-      vueVersion
-    )
-    diagnoseVersionedHandleMethods(
-      node,
-      file,
-      diagnostics,
-      refAnalysis.watchHandleNames,
-      vueVersion
-    )
-    diagnoseAsyncComponentUsage(node, file, diagnostics, vueVersion)
-    diagnoseAppApiUsage(
-      node,
-      file,
-      diagnostics,
-      refAnalysis.appNames,
-      appApiState,
-      vueVersion
-    )
-    diagnoseProvideAfterSetup(node, file, diagnostics)
-    diagnoseVue2TriggerRef(node, file, diagnostics, refAnalysis, vueVersion)
-    diagnosePreferUseTemplateRef(node, file, diagnostics, templateRefs)
-    diagnoseBrowserApiInSetup(node, file, diagnostics, source, ssrSignal)
-    diagnoseRandomOrLocalTimeRender(node, file, diagnostics, source, ssrSignal)
-    diagnoseAsyncSetupWithoutSuspense(node, file, diagnostics)
-    diagnoseVue2AsyncSetup(node, file, diagnostics, vueVersion)
-    diagnoseStaticIsShallow(node, file, diagnostics, refAnalysis, vueVersion)
-    diagnoseVue2ObserverMutation(node, file, diagnostics, vueVersion)
-    diagnoseSetupContextExpose(node, file, diagnostics, vueVersion)
-    diagnoseInjectionUsage(node, file, diagnostics, vueVersion)
-    diagnoseUseModel(node, file, diagnostics, propNames, definePropsNames)
+    const write = type === 'AssignmentExpression' || type === 'UpdateExpression'
+    const mutation = write || (type === 'UnaryExpression' && node.operator === 'delete')
+    if (write) diagnosePropMutation(node, file, diagnostics, propNames, propBindings, destructuredDefineProps)
+    if (type === 'VariableDeclarator') diagnoseSetupPropsDestructure(node, file, diagnostics, source)
+    if (!refBindings.empty) diagnoseRefAsOperand(node, file, diagnostics, refBindings)
+    if (api === 'watch') {
+      diagnoseDefinePropsWatchGetter(node, file, diagnostics, destructuredDefineProps)
+      diagnoseWatcherSideEffectCleanup(node, file, diagnostics, source)
+      diagnoseWatchDerivedState(node, file, diagnostics, refBindings, refAnalysis.writeCounts, source)
+      diagnoseWatchReactiveProperty(node, file, diagnostics, refAnalysis.reactiveNames, propBindings, refBindings)
+      diagnoseWatchSelfMutation(node, file, diagnostics, refBindings, source, vueVersion)
+      diagnoseWatchAsyncStaleWrite(node, file, diagnostics, refBindings, refAnalysis.writeCounts, source, vueVersion)
+      diagnosePostFlushDomWatch(node, file, diagnostics, source)
+    } else if (api === 'watchEffect') {
+      diagnoseWatcherSideEffectCleanup(node, file, diagnostics, source)
+      diagnoseAsyncWatchEffectAfterAwait(node, file, diagnostics, source)
+    }
+    if (api === 'onWatcherCleanup') diagnoseOnWatcherCleanupAfterAwait(node, file, diagnostics, source)
+    if (api === 'onUpdated') diagnoseMutationInOnUpdated(node, file, diagnostics, source)
+    if (mutation || call) {
+      diagnoseShallowRefNestedMutation(node, file, diagnostics, refAnalysis.shallowNames, refAnalysis.triggeredShallowRefs)
+      if (write) diagnoseReactiveReassignment(node, file, diagnostics, refAnalysis.reactiveNames)
+      diagnoseReadonlyMutation(node, file, diagnostics, refAnalysis.readonlyNames, refAnalysis.shallowReadonlyNames)
+      diagnoseShallowReactiveNestedMutation(node, file, diagnostics, refAnalysis.shallowReactiveNames)
+    }
+    if (api === 'customRef') diagnoseCustomRefContract(node, file, diagnostics, source)
+    if (api === 'toRefs') diagnoseToRefsPlainObject(node, file, diagnostics)
+    if (api === 'watch' || api === 'watchEffect') diagnoseVersionedWatchOptions(node, file, diagnostics, source, vueVersion)
+    if (api) diagnoseVersionedVueApi(node, file, diagnostics, vueVersion)
+    if (vue27 && api) {
+      diagnoseVue2ReactiveTarget(node, file, diagnostics, vueVersion)
+      diagnoseVue2ReadonlyTarget(node, file, diagnostics, vueVersion)
+    }
+    if (api === 'computed') diagnoseComputedGetter(node, file, diagnostics, refAnalysis)
+    if (mutation) diagnoseComputedReadonlyWrite(node, file, diagnostics, refAnalysis.computedReadonlyNames, refAnalysis.templateRefBindings)
+    if (call && node.callee?.type === 'MemberExpression') {
+      diagnoseEffectScopeState(node, file, diagnostics, refAnalysis.effectScopeNames, inactiveEffectScopes, vueVersion)
+      diagnoseVersionedHandleMethods(node, file, diagnostics, refAnalysis.watchHandleNames, vueVersion)
+    }
+    if (api === 'defineAsyncComponent') diagnoseAsyncComponentUsage(node, file, diagnostics, vueVersion)
+    if (mutation || call) diagnoseAppApiUsage(node, file, diagnostics, refAnalysis.appNames, appApiState, vueVersion)
+    if (api) diagnoseProvideAfterSetup(node, file, diagnostics)
+    if (vue27 && api === 'triggerRef') diagnoseVue2TriggerRef(node, file, diagnostics, refAnalysis, vueVersion)
+    if (type === 'VariableDeclarator') diagnosePreferUseTemplateRef(node, file, diagnostics, templateRefs)
+    if (ssrSignal) {
+      diagnoseBrowserApiInSetup(node, file, diagnostics, source, ssrSignal)
+      if (call || type === 'NewExpression') diagnoseRandomOrLocalTimeRender(node, file, diagnostics, source, ssrSignal)
+    }
+    if (type === 'Property') {
+      diagnoseAsyncSetupWithoutSuspense(node, file, diagnostics)
+      if (vue27) diagnoseVue2AsyncSetup(node, file, diagnostics, vueVersion)
+      diagnoseSetupContextExpose(node, file, diagnostics, vueVersion)
+    }
+    if (type === 'IfStatement' || type === 'ConditionalExpression') diagnoseStaticIsShallow(node, file, diagnostics, refAnalysis, vueVersion)
+    if (vue27 && call) diagnoseVue2ObserverMutation(node, file, diagnostics, vueVersion)
+    if (api === 'inject' || api === 'provide') diagnoseInjectionUsage(node, file, diagnostics, vueVersion)
+    if (api === 'useModel') diagnoseUseModel(node, file, diagnostics, propNames, definePropsNames)
   })
 
   diagnoseDetachedEffectScopes(file, diagnostics, refAnalysis)
@@ -858,10 +836,12 @@ function diagnoseScriptProgram(
     templateRefs,
     vueVersion
   )
-  diagnoseDuplicateProvideKeys(program, file, diagnostics)
-  diagnoseSetupApiOutsideContext(program, file, diagnostics, source, vueVersion)
-  diagnoseToRawEscapes(program, file, diagnostics)
+  // Only pay for scope-sensitive walks when a finding is possible.
+  if (provideCount > 1) diagnoseDuplicateProvideKeys(program, file, diagnostics)
+  if (hasSetupApi) diagnoseSetupApiOutsideContext(program, file, diagnostics, source, vueVersion)
+  if (hasToRaw) diagnoseToRawEscapes(program, file, diagnostics)
   diagnosePreferDefineModel(file, diagnostics, definePropsNames, defineEmitNames, hasDefineModel, source)
+  return hasResources
 }
 
 /**
@@ -945,7 +925,7 @@ function diagnoseRefAsOperand(
   diagnostics: Diagnostic[],
   refBindings: TrackedBindings
 ): void {
-  if (refBindings.size === 0) return
+  if (refBindings.empty) return
 
   if (node.type === 'BinaryExpression' || node.type === 'LogicalExpression') {
     for (const side of [node.left, node.right]) {
@@ -1314,7 +1294,7 @@ function diagnoseWatchDerivedState(
   writeCounts: Map<Node, number>,
   source: string
 ): void {
-  if (!isVueCall(node, 'watch') || refBindings.size === 0) return
+  if (!isVueCall(node, 'watch') || refBindings.empty) return
   const callback = node.arguments?.[1]
   if (!callback || (callback.type !== 'ArrowFunctionExpression' && callback.type !== 'FunctionExpression')) {
     return
@@ -1526,7 +1506,7 @@ function diagnoseShallowRefNestedMutation(
   shallowNames: TrackedBindings,
   triggeredShallowRefs: TrackedBindings
 ): void {
-  if (shallowNames.size === 0) return
+  if (shallowNames.empty) return
   const assignmentTarget = node.type === 'AssignmentExpression'
     ? (Array.isArray(node.left) ? undefined : node.left)
     : node.type === 'UpdateExpression'
@@ -1595,7 +1575,7 @@ function diagnoseReadonlyMutation(
   readonlyNames: TrackedBindings,
   shallowReadonlyNames: TrackedBindings
 ): void {
-  if (readonlyNames.size === 0) return
+  if (readonlyNames.empty) return
   const target = mutationTarget(node)
   const methodMutation = isMutatingMethodCall(node)
   let root = target ? memberRoot(target, readonlyNames) : undefined
@@ -1640,7 +1620,7 @@ function diagnoseShallowReactiveNestedMutation(
   diagnostics: Diagnostic[],
   shallowReactiveNames: TrackedBindings
 ): void {
-  if (shallowReactiveNames.size === 0) return
+  if (shallowReactiveNames.empty) return
   const target = mutationTarget(node)
   let root = target ? memberRoot(target, shallowReactiveNames) : undefined
   let nested = Boolean(root && root.depth > 1)
@@ -2644,6 +2624,11 @@ function stableArgumentKey(node: Node | undefined): string | undefined {
     : undefined
 }
 
+function isScriptChildKey(node: Node, key: string): boolean {
+  return key !== 'parent' && key !== 'loc' && key !== 'range'
+    && key !== 'tokens' && key !== 'comments' && Object.hasOwn(node, key)
+}
+
 function isAstNode(value: unknown): value is Node {
   return Boolean(value && typeof value === 'object' && 'type' in value)
 }
@@ -2819,8 +2804,9 @@ function diagnoseToRawEscapes(
           ))
         }
       }
-      for (const [key, value] of Object.entries(node)) {
-        if (key === 'parent' || key === 'loc' || key === 'range') continue
+      for (const key in node) {
+        if (!isScriptChildKey(node, key)) continue
+        const value = node[key as keyof Node]
         if (Array.isArray(value)) {
           for (const child of value) {
             if (isAstNode(child)) walk(child)
@@ -2870,8 +2856,9 @@ function diagnoseDuplicateProvideKeys(
       if (node.alternate) walk(node.alternate, new Set(scope))
       return
     }
-    for (const [key, value] of Object.entries(node)) {
-      if (key === 'parent' || key === 'loc' || key === 'range') continue
+    for (const key in node) {
+      if (!isScriptChildKey(node, key)) continue
+      const value = node[key as keyof Node]
       if (Array.isArray(value)) {
         for (const child of value) {
           if (isAstNode(child)) walk(child, scope)
@@ -2918,8 +2905,9 @@ function diagnoseSetupApiOutsideContext(
 function walkOutsideFunctions(node: Node, visit: (node: Node) => void | false, isRoot = true): void {
   if (!isRoot && isFunctionNode(node)) return
   if (visit(node) === false) return
-  for (const [key, value] of Object.entries(node)) {
-    if (key === 'parent' || key === 'loc' || key === 'range') continue
+  for (const key in node) {
+    if (!isScriptChildKey(node, key)) continue
+    const value = node[key as keyof Node]
     if (Array.isArray(value)) {
       for (const child of value) {
         if (isAstNode(child)) walkOutsideFunctions(child, visit, false)
@@ -3470,37 +3458,26 @@ function findRefBindings(program: Node): ReactiveBindingAnalysis {
         : mutationTarget(node)
     if (write) sourceWrites.push(write)
     if (node.type === 'VariableDeclarator' && node.id?.name) {
+      const api = vueCallName(node.init)
       if (
-        (isVueCall(node.init, 'ref') || isVueCall(node.init, 'shallowRef') || isVueCall(node.init, 'reactive'))
+        (api === 'ref' || api === 'shallowRef' || api === 'reactive')
         && node.init?.arguments?.[0]?.type === 'ArrayExpression'
       ) {
         arraySources.add(node.id)
       }
-      if (isVueCall(node.init, 'ref') || isVueCall(node.init, 'shallowRef')) {
-        names.add(node.id)
-      }
-      if (isVueCall(node.init, 'shallowRef')) {
-        shallowNames.add(node.id)
-      }
-      if (isVueCall(node.init, 'reactive') || isVueCall(node.init, 'shallowReactive')) {
-        reactiveNames.add(node.id)
-      }
-      if (isVueCall(node.init, 'shallowReactive')) {
-        shallowReactiveNames.add(node.id)
-      }
-      if (isVueCall(node.init, 'readonly') || isVueCall(node.init, 'shallowReadonly')) {
-        readonlyNames.add(node.id)
-      }
-      if (isVueCall(node.init, 'shallowReadonly')) {
-        shallowReadonlyNames.add(node.id)
-      }
-      if (isVueCall(node.init, 'computed')) {
+      if (api === 'ref' || api === 'shallowRef') names.add(node.id)
+      if (api === 'shallowRef') shallowNames.add(node.id)
+      if (api === 'reactive' || api === 'shallowReactive') reactiveNames.add(node.id)
+      if (api === 'shallowReactive') shallowReactiveNames.add(node.id)
+      if (api === 'readonly' || api === 'shallowReadonly') readonlyNames.add(node.id)
+      if (api === 'shallowReadonly') shallowReadonlyNames.add(node.id)
+      if (api === 'computed') {
         names.add(node.id)
         if (isReadonlyComputedCall(node.init)) {
           computedReadonlyNames.add(node.id)
         }
       }
-      if (isVueCall(node.init, 'useTemplateRef')) {
+      if (api === 'useTemplateRef') {
         names.add(node.id)
         shallowNames.add(node.id)
         readonlyNames.add(node.id)
@@ -3510,27 +3487,17 @@ function findRefBindings(program: Node): ReactiveBindingAnalysis {
           node
         })
       }
-      if (isVueCall(node.init, 'effectScope')) {
+      if (api === 'effectScope') {
         effectScopeNames.add(node.id)
+        if (isBooleanLiteral(node.init?.arguments?.[0], true)) {
+          detachedEffectScopes.add(node.id)
+          detachedEffectScopeNodes.set(node.id, node)
+        }
       }
-      if (
-        isVueCall(node.init, 'watch')
-        || isVueCall(node.init, 'watchEffect')
-        || isVueCall(node.init, 'watchPostEffect')
-        || isVueCall(node.init, 'watchSyncEffect')
-      ) {
+      if (api === 'watch' || api === 'watchEffect' || api === 'watchPostEffect' || api === 'watchSyncEffect') {
         watchHandleNames.add(node.id)
       }
-      if (isVueCall(node.init, 'createApp') || isVueCall(node.init, 'createSSRApp')) {
-        appNames.add(node.id)
-      }
-      if (
-        isVueCall(node.init, 'effectScope')
-        && isBooleanLiteral(node.init?.arguments?.[0], true)
-      ) {
-        detachedEffectScopes.add(node.id)
-        detachedEffectScopeNodes.set(node.id, node)
-      }
+      if (api === 'createApp' || api === 'createSSRApp') appNames.add(node.id)
       return
     }
 
@@ -3705,10 +3672,12 @@ function collectIdentifiers(value: Node | Node[] | undefined): string[] {
       node.forEach((item) => visit(item))
       return
     }
-    for (const [key, child] of Object.entries(node)) {
-      if (key === 'parent' || key === 'loc' || key === 'range') continue
-      if (Array.isArray(child)) child.forEach((item) => item && typeof item === 'object' && visit(item as Node))
-      else if (child && typeof child === 'object') visit(child as Node)
+    for (const key in node) {
+      if (!isScriptChildKey(node, key)) continue
+      const child = node[key as keyof Node]
+      if (Array.isArray(child)) {
+        for (const item of child) if (item && typeof item === 'object') visit(item as Node)
+      } else if (child && typeof child === 'object') visit(child as Node)
     }
   }
   visit(value as Node | undefined)
@@ -3788,14 +3757,23 @@ function visitTemplate(node: Node, visit: (node: Node) => void): void {
   for (const child of node.children ?? []) visitTemplate(child, visit)
 }
 
+const programOrder = new WeakMap<Node, Node[]>()
+
 function visitScript(node: Node, visit: (node: Node) => void): void {
+  const order = programOrder.get(node)
+  if (!order) return walkScript(node, visit)
+  for (const item of order) visit(item)
+}
+
+function walkScript(node: Node, visit: (node: Node) => void): void {
   visit(node)
-  for (const [key, value] of Object.entries(node)) {
-    if (key === 'parent' || key === 'loc' || key === 'range') continue
+  for (const key in node) {
+    if (!isScriptChildKey(node, key)) continue
+    const value = node[key as keyof Node]
     if (Array.isArray(value)) {
-      for (const child of value) if (child && typeof child === 'object') visitScript(child as Node, visit)
+      for (const child of value) if (child && typeof child === 'object') walkScript(child as Node, visit)
     } else if (value && typeof value === 'object') {
-      visitScript(value as Node, visit)
+      walkScript(value as Node, visit)
     }
   }
 }

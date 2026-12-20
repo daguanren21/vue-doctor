@@ -55,6 +55,27 @@ async function publicContracts(evidence: ComponentLibraryEvidence, declaration?:
 }
 
 describe('runtime attribute fallthrough', () => {
+  test('isolates DOM attributes and re-reads changed SFC exports across extractions', async () => {
+    const evidence = await fixture({
+      'index.mjs': `export { default as Link } from './Link.vue'`,
+      'Link.vue': '<template><a v-bind="$attrs" /></template>'
+    })
+    const first = await readRuntimeFallthrough(evidence)
+    const target = first.publicComponents![0]!.fallthrough.attributeTargets![0]!
+    if (target.kind !== 'element') throw new Error('Expected a native link target')
+    expect(target.supportedAttributes).toContain('href')
+    target.supportedAttributes!.splice(0)
+    const second = await readRuntimeFallthrough(evidence)
+    expect(second.publicComponents![0]!.fallthrough.attributeTargets![0]).toMatchObject({
+      name: 'a', supportedAttributes: expect.arrayContaining(['href'])
+    })
+    await writeFile(join(evidence.package.packageRoot!, 'Link.vue'), '<template><input v-bind="$attrs" /></template>')
+    const changed = await readRuntimeFallthrough(evidence)
+    expect(changed.publicComponents![0]!.fallthrough.attributeTargets![0]).toMatchObject({
+      name: 'input', supportedAttributes: expect.arrayContaining(['value'])
+    })
+  })
+
   test('extracts child forwarding, native roots, and closed inheritance', async () => {
     const evidence = await fixture({
       'index.mjs': `

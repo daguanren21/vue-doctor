@@ -99,8 +99,10 @@ export function collectScriptBindingFacts(program: unknown): ScriptBindingFacts 
   }
 
   const walkChildren = (node: AstNode, scope: number): void => {
-    for (const [key, value] of Object.entries(node)) {
-      if (SKIPPED_KEYS.has(key)) continue
+    for (const key in node) {
+      if (SKIPPED_KEYS.has(key) || !Object.hasOwn(node, key)) continue
+      const value = node[key]
+      if (!value || typeof value !== 'object') continue
       if (Array.isArray(value)) {
         for (const child of value) {
           const childNode = asNode(child)
@@ -119,12 +121,7 @@ export function collectScriptBindingFacts(program: unknown): ScriptBindingFacts 
       if (!source || node.importKind === 'type') return
       for (const specifier of node.specifiers ?? []) {
         if (specifier.importKind === 'type' || !specifier.local?.name) continue
-        const imported = specifier.type === 'ImportNamespaceSpecifier'
-          ? '*'
-          : specifier.type === 'ImportDefaultSpecifier'
-            ? 'default'
-            : specifier.imported?.name
-              ?? (typeof specifier.imported?.value === 'string' ? specifier.imported.value : undefined)
+        const imported = importedName(specifier)
         addBinding(scope, {
           name: specifier.local.name,
           kind: 'import',
@@ -209,6 +206,13 @@ export function collectScriptBindingFacts(program: unknown): ScriptBindingFacts 
   return { scopes }
 }
 
+export function importedName(specifier: AstNode): string | undefined {
+  if (specifier.type === 'ImportNamespaceSpecifier') return '*'
+  if (specifier.type === 'ImportDefaultSpecifier') return 'default'
+  return specifier.imported?.name
+    ?? (typeof specifier.imported?.value === 'string' ? specifier.imported.value : undefined)
+}
+
 /** Returns the binding visible for an identifier at the node's start offset. */
 export function resolveLexicalBinding(
   facts: ScriptBindingFacts,
@@ -219,16 +223,23 @@ export function resolveLexicalBinding(
   const offset = node.range?.[0]
   if (offset === undefined) return undefined
 
-  const candidates = facts.scopes
-    .map((scope, index) => ({ scope, index }))
-    .filter(({ scope }) => scope.range[0] <= offset && offset <= scope.range[1])
-    .sort((left, right) => scopeDepth(facts, right.index) - scopeDepth(facts, left.index))
-
-  for (const { scope } of candidates) {
-    const binding = scope.bindings.find((candidate) => candidate.name === node.name)
-    if (binding) return binding
+  // Only compare depths when the same name is visible in more than one scope.
+  // Equal depths retain the original scope order, including at range boundaries.
+  let match: LexicalBindingFact | undefined
+  let matchScope = -1
+  for (let index = 0; index < facts.scopes.length; index++) {
+    const scope = facts.scopes[index]!
+    if (offset < scope.range[0] || offset > scope.range[1]) continue
+    for (const binding of scope.bindings) {
+      if (binding.name !== node.name) continue
+      if (!match || scopeDepth(facts, index) > scopeDepth(facts, matchScope)) {
+        match = binding
+        matchScope = index
+      }
+      break
+    }
   }
-  return undefined
+  return match
 }
 
 /** Resolves only bindings introduced by an ESM import declaration. */

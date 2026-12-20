@@ -1,4 +1,11 @@
-import type { AnalyzeSourceTextOptions, SourceAnalysisFact, SourceDocument, TargetFiles, VueComponentUsage, VueSourceUsageReport } from '@daguanren21/vue-doctor-source'
+import type {
+  AnalyzeSourceTextOptions,
+  SourceAnalysisFact,
+  SourceDocument,
+  TargetFiles,
+  VueComponentUsage,
+  VueSourceUsageReport
+} from './source-contracts.js'
 import type {
   ComponentOwnership,
   CoverageStatus,

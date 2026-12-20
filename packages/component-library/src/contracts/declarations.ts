@@ -9,6 +9,7 @@ import {
 import type {
   Checker,
   Project,
+  Signature,
   Symbol as TypeScriptSymbol,
   Type,
   TypeReference
@@ -46,7 +47,8 @@ export async function readTypeScriptContracts(
 }
 
 export async function readTypeScriptContractsWithCacheInputs(
-  evidence: ComponentLibraryEvidence
+  evidence: ComponentLibraryEvidence,
+  demand?: { names: ReadonlySet<string>; metadata: readonly ComponentContractMap[] }
 ): Promise<DeclarationContractReadResult> {
   const entries = evidence.artifacts.declarationEntries
   const sources = entries.map(toTypeScriptProvenance)
@@ -84,7 +86,15 @@ export async function readTypeScriptContractsWithCacheInputs(
     }
   })
   let snapshot: ReturnType<API['updateSnapshot']> | undefined
-  const identities = new Map<number, { names: Set<string>; contracts: ComponentContract[] }>()
+  const identities = new Map<number, Set<string>>()
+  const exports = new Map<string, { identity: number; materialize: () => ComponentContract }>()
+  // Native objects are interned per project. Never reuse numeric IDs across checkers or snapshots.
+  const cache: DeclarationQueries = {
+    propTypes: new Map(),
+    propSymbols: new Map(),
+    listeners: new Map(),
+    instances: new Map()
+  }
 
   try {
     snapshot = api.updateSnapshot({ openFiles: entries.map((entry) => entry.path) })
@@ -107,34 +117,46 @@ export async function readTypeScriptContractsWithCacheInputs(
         const symbol = exported.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(exported) : exported
         const location = getSymbolLocation(symbol, project, sourceFile)
         const type = checker.getTypeOfSymbolAtLocation(symbol, location)
-        const instance = getComponentInstanceType(checker, type)
+        let instance = cache.instances.get(type)
+        if (instance === undefined) {
+          instance = getComponentInstance(checker, type) ?? null
+          cache.instances.set(type, instance)
+        }
 
         if (!instance) {
           continue
         }
 
-        let group = identities.get(symbol.id)
-        if (!group) {
+        let names = identities.get(symbol.id)
+        if (!names) {
           const publicName = getPublicSymbolName(checker, project, symbol)
-          group = { names: new Set(publicName ? [publicName] : []), contracts: [] }
-          identities.set(symbol.id, group)
+          names = new Set(publicName ? [publicName] : [])
+          identities.set(symbol.id, names)
         }
-        group.names.add(exported.name)
-        if (components.has(exported.name)) {
-          continue
-        }
-
-        const contract = createContractFromInstance(
-          checker,
-          project,
-          exported.name,
-          instance,
-          location,
-          provenance
-        )
-        components.set(exported.name, contract)
-        group.contracts.push(contract)
+        names.add(exported.name)
+        if (exports.has(exported.name)) continue
+        exports.set(exported.name, {
+          identity: symbol.id,
+          materialize: () => createContractFromInstance(
+            checker, project, exported.name, instance, location, provenance, cache
+          )
+        })
       }
+    }
+
+    // Resolve aliases over the complete export set before selecting any payloads.
+    const owners = new Map<string, number | null>()
+    for (const [identity, names] of identities) {
+      for (const name of names) owners.set(name, owners.has(name) ? null : identity)
+    }
+    const selected = demand && selectDeclarationNames(demand.names, demand.metadata, identities, exports)
+    for (const [name, entry] of exports) {
+      if (selected && !selected.has(name)) continue
+      const contract = entry.materialize()
+      contract.aliases = [...identities.get(entry.identity)!]
+        .filter(alias => alias !== name && owners.get(alias) === entry.identity)
+        .sort((left, right) => left.localeCompare(right))
+      components.set(name, contract)
     }
   } finally {
     try {
@@ -144,26 +166,49 @@ export async function readTypeScriptContractsWithCacheInputs(
     }
   }
 
-  const nameIdentities = new Map<string, number | null>()
-  for (const [identity, group] of identities) {
-    for (const name of group.names) {
-      const owner = nameIdentities.get(name)
-      nameIdentities.set(name, owner === undefined || owner === identity ? identity : null)
-    }
-  }
-  for (const [identity, group] of identities) {
-    const names = [...group.names]
-      .filter((name) => nameIdentities.get(name) === identity)
-      .sort((left, right) => left.localeCompare(right))
-    for (const contract of group.contracts) {
-      contract.aliases = names.filter((name) => name !== contract.name)
-    }
-  }
-
   return {
     contracts: { components, sources, problems },
     cacheInputs: finalizeDeclarationCacheInputs(tracking)
   }
+}
+
+function selectDeclarationNames(
+  requested: ReadonlySet<string>,
+  metadata: readonly ComponentContractMap[],
+  identities: ReadonlyMap<number, Set<string>>,
+  exports: ReadonlyMap<string, unknown>
+): Set<string> | undefined {
+  const links = new Map<string, string[]>()
+  function connect(name: string, alias: string) {
+    if (name === alias) return
+    const adjacent = links.get(name)
+    if (adjacent) adjacent.push(alias)
+    else links.set(name, [alias])
+  }
+  for (const map of metadata) {
+    for (const [key, contract] of map.components) {
+      for (const alias of [contract.name, ...contract.aliases]) {
+        connect(key, alias)
+        connect(alias, key)
+      }
+    }
+  }
+  for (const names of identities.values()) {
+    if (names.size < 2) continue
+    const first = names.values().next().value!
+    for (const name of names) {
+      connect(first, name)
+      connect(name, first)
+    }
+  }
+  const selected = new Set(requested)
+  for (const name of selected) {
+    for (const alias of links.get(name) ?? []) selected.add(alias)
+  }
+  // With no matching names the caller must still distinguish an unavailable
+  // library from a usable one with an unmatched direct import.
+  for (const name of exports.keys()) if (selected.has(name)) return selected
+  return undefined
 }
 
 interface DeclarationCacheInputTracker {
@@ -255,11 +300,23 @@ function getPublicSymbolName(
   return target?.id === symbol.id ? symbol.name : undefined
 }
 
-function getComponentInstanceType(
+interface ComponentInstance {
+  propsSymbol?: TypeScriptSymbol
+  emitSymbol?: TypeScriptSymbol
+}
+
+interface DeclarationQueries {
+  propTypes: Map<Type, PropTypeDescriptor[]>
+  propSymbols: Map<TypeScriptSymbol, { location: Node; type: Type }>
+  listeners: Map<Type, readonly Signature[]>
+  instances: Map<Type, ComponentInstance | null>
+}
+
+function getComponentInstance(
   checker: Checker,
   type: Type,
   seen = new Set<number>()
-): Type | undefined {
+): ComponentInstance | undefined {
   if (seen.has(type.id)) {
     return undefined
   }
@@ -267,14 +324,15 @@ function getComponentInstanceType(
 
   for (const signature of checker.getSignaturesOfType(type, SignatureKind.Construct)) {
     const instance = checker.getReturnTypeOfSignature(signature)
-    if (instance && isComponentInstance(checker, instance)) {
-      return instance
-    }
+    if (!instance) continue
+    const propsSymbol = checker.getPropertyOfType(instance, '$props')
+    const emitSymbol = checker.getPropertyOfType(instance, '$emit')
+    if (propsSymbol || emitSymbol) return { propsSymbol, emitSymbol }
   }
 
   if (type.isIntersectionType() || type.isUnionType()) {
     for (const member of type.getTypes()) {
-      const instance = getComponentInstanceType(checker, member, seen)
+      const instance = getComponentInstance(checker, member, seen)
       if (instance) {
         return instance
       }
@@ -283,7 +341,7 @@ function getComponentInstanceType(
 
   if (isTypeReference(type)) {
     for (const argument of checker.getTypeArguments(type)) {
-      const instance = getComponentInstanceType(checker, argument, seen)
+      const instance = getComponentInstance(checker, argument, seen)
       if (instance) {
         return instance
       }
@@ -300,23 +358,20 @@ function isTypeReference(type: Type): type is TypeReference {
   )
 }
 
-function isComponentInstance(checker: Checker, type: Type) {
-  return Boolean(checker.getPropertyOfType(type, '$props') || checker.getPropertyOfType(type, '$emit'))
-}
-
 function createContractFromInstance(
   checker: Checker,
   project: Project,
   exportedName: string,
-  instance: Type,
+  instance: ComponentInstance,
   location: Node,
-  provenance: ContractProvenance
+  provenance: ContractProvenance,
+  cache: DeclarationQueries
 ): ComponentContract {
-  const propsSymbol = checker.getPropertyOfType(instance, '$props')
-  const emitSymbol = checker.getPropertyOfType(instance, '$emit')
+  const { propsSymbol, emitSymbol } = instance
+  const { propTypes, propSymbols } = cache
   const props = new Map<string, PropContract>()
   const events = new Map<string, EventContract>()
-  const listenerEvents = new Map<string, EventContract>()
+  const listenerTypes = new Map<string, Type>()
   const propIssues: ContractIssue[] = []
   const eventIssues: ContractIssue[] = []
   let propsAcceptance: 'closed' | 'open' | 'unknown' = 'unknown'
@@ -345,18 +400,22 @@ function createContractFromInstance(
 
         const eventName = getListenerEventName(name)
         const propLocation = getSymbolLocation(prop, project, location)
-        const propType = checker.getTypeOfSymbolAtLocation(prop, propLocation)
+        let resolved = propSymbols.get(prop)
+        if (resolved?.location !== propLocation) {
+          resolved = { location: propLocation, type: checker.getTypeOfSymbolAtLocation(prop, propLocation) }
+          propSymbols.set(prop, resolved)
+        }
+        const propType = resolved.type
+        const cached = propTypes.get(propType)
+        const types = cached ? cached.map(descriptor => ({ ...descriptor })) : describePropTypes(checker, propType)
+        if (!cached) propTypes.set(propType, types)
         props.set(name, {
           name,
           required: !(prop.flags & SymbolFlags.Optional),
-          types: describePropTypes(checker, propType)
+          types
         })
         if (eventName) {
-          listenerEvents.set(eventName, {
-            name: eventName,
-            signatures: listenerSignatures(checker, prop, project, location),
-            source: 'listener-prop'
-          })
+          listenerTypes.set(eventName, propType)
         }
       }
 
@@ -394,7 +453,6 @@ function createContractFromInstance(
           eventParameter,
           getSymbolLocation(eventParameter, project, location)
         )
-        const eventSignature = createEventSignature(checker, project, location, signature, parameters)
         const eventNames = getStringLiteralValues(eventParameterType)
 
         if (eventParameterType.flags & TypeFlags.String) {
@@ -408,6 +466,8 @@ function createContractFromInstance(
           })
         }
 
+        if (!eventNames.length) continue
+        const eventSignature = createEventSignature(checker, project, location, signature, parameters)
         for (const eventName of eventNames) {
           const current = events.get(eventName)
           const next: EventContract = current ?? {
@@ -430,9 +490,13 @@ function createContractFromInstance(
   }
 
   let hasListenerFallback = false
-  for (const [eventName, event] of listenerEvents) {
+  for (const [eventName, type] of listenerTypes) {
     if (!events.has(eventName)) {
-      events.set(eventName, event)
+      events.set(eventName, {
+        name: eventName,
+        signatures: listenerSignatures(checker, type, project, location, cache),
+        source: 'listener-prop'
+      })
       hasListenerFallback = true
     }
   }
@@ -451,7 +515,7 @@ function createContractFromInstance(
     props: propsSymbol
       ? createDimension(propIssues.length > 0 ? 'partial' : 'known', propsAcceptance, props, propIssues)
       : createUnknownDimension(),
-    events: emitSymbol || listenerEvents.size > 0
+    events: emitSymbol || listenerTypes.size > 0
       ? createDimension(
         eventIssues.length > 0 ? 'partial' : 'known',
         eventsAcceptance,
@@ -469,7 +533,7 @@ function createEventSignature(
   checker: Checker,
   project: Project,
   location: Node,
-  signature: ReturnType<Checker['getSignaturesOfType']>[number],
+  signature: Signature,
   parameters: readonly TypeScriptSymbol[],
   payloadStart = 1
 ): EventSignature {
@@ -483,7 +547,8 @@ function createEventSignature(
       const declaration = signature.declaration?.resolve(project) as CallSignatureDeclaration | undefined
       const restTypeNode = declaration?.parameters.at(-1)?.type
       const elements = restTypeNode?.kind === SyntaxKind.TupleType ? (restTypeNode as TupleTypeNode).elements : undefined
-      const tupleParameters = tupleType.elementFlags.map((flags, index) => {
+      // The native bridge omits the empty elementFlags array for `...args: []`.
+      const tupleParameters = (tupleType.elementFlags ?? []).map((flags, index) => {
         const element = elements?.[index]
         return {
           name: element?.kind === SyntaxKind.NamedTupleMember ? (element as NamedTupleMember).name.text : undefined,
@@ -534,12 +599,17 @@ function isOptionalParameter(parameter: TypeScriptSymbol): boolean {
 
 function listenerSignatures(
   checker: Checker,
-  prop: TypeScriptSymbol,
+  type: Type,
   project: Project,
-  location: Node
+  location: Node,
+  cache: DeclarationQueries
 ): EventSignature[] {
-  const type = checker.getTypeOfSymbolAtLocation(prop, getSymbolLocation(prop, project, location))
-  const signatures = checker.getSignaturesOfType(checker.getNonNullableType(type) ?? type, SignatureKind.Call)
+  // Native signatures belong to the snapshot. Materialize independent payloads at each use site.
+  let signatures = cache.listeners.get(type)
+  if (!signatures) {
+    signatures = checker.getSignaturesOfType(checker.getNonNullableType(type) ?? type, SignatureKind.Call)
+    cache.listeners.set(type, signatures)
+  }
   return signatures.length > 0
     ? signatures.map((signature) => createEventSignature(
         checker,

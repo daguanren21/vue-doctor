@@ -19,7 +19,7 @@ import {
   extractComponentLibraryContractsWithReaders,
   mergeComponentContractMaps
 } from './merge.js'
-import { createContractCacheKey, readContractCache } from './cache.js'
+import { createContractCacheKey, readContractCache, writeContractCache } from './cache.js'
 
 const fixtureRoots: string[] = []
 // Inferred native TypeScript projects have no fingerprintable config and bypass persistence.
@@ -798,6 +798,37 @@ export default { props: { mode: Number, obsolete: Boolean } }
     expect(await extractComponentLibraryContracts(evidence)).toEqual(result)
   })
 
+  test('revalidates non-directory probes and peer link destinations across scans', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'vue-doctor-probe-cache-'))
+    fixtureRoots.push(root)
+    const cache = join(root, 'cache')
+    const parent = join(root, 'parent')
+    const peers = join(root, 'peers')
+    await writeFile(parent, 'file')
+    await mkdir(peers)
+    await mkdir(join(root, 'a'))
+    await mkdir(join(root, 'b'))
+    const peer = join(peers, 'peer')
+    await symlink(join(root, 'a'), peer, 'junction')
+    const key = createVueDoctorCacheKey(['probe-cache'])
+    const inputs = {
+      reliable: true, files: [], fileProbes: [join(parent, 'types.d.ts')],
+      directoryProbes: [peers], resolutions: []
+    }
+    const contracts = { components: new Map(), problems: [], sources: [] }
+    await writeContractCache(key, contracts, inputs, cache)
+    expect(await readContractCache(key, cache)).toEqual(contracts)
+    await rm(peer)
+    await symlink(join(root, 'b'), peer, 'junction')
+    expect(await readContractCache(key, cache)).toBeUndefined()
+    await writeContractCache(key, contracts, inputs, cache)
+    expect(await readContractCache(key, cache)).toEqual(contracts)
+    await rm(parent)
+    await mkdir(parent)
+    await writeFile(join(parent, 'types.d.ts'), 'export {}')
+    expect(await readContractCache(key, cache)).toBeUndefined()
+  })
+
   test('invalidates cached declarations when a transitive type dependency changes', async () => {
     const cacheDirectory = await mkdtemp(join(tmpdir(), 'vue-doctor-contract-cache-transitive-'))
     fixtureRoots.push(cacheDirectory)
@@ -814,6 +845,7 @@ export default { props: { mode: Number, obsolete: Boolean } }
     const key = await createContractCacheKey(evidence)
     expect(await readContractCache(key!, cacheDirectory)).toEqual(first)
     first.components.get('ExampleButton')!.props.entries.delete('label')
+    expect((await readContractCache(key!, cacheDirectory))?.components.get('ExampleButton')?.props.entries.has('label')).toBe(true)
     const hot = await extractComponentLibraryContracts(evidence)
     expect(hot.components.get('ExampleButton')?.props.entries.has('label')).toBe(true)
 
@@ -1043,6 +1075,57 @@ export declare const ExampleButton: {
 
     expect(result.components.get('ExampleButton')?.events.entries.has('click')).toBe(true)
     expect(result.components.get('example-button')?.events.entries.has('click')).toBe(true)
+  })
+
+  test('selects declaration payloads through metadata aliases without poisoning full or disjoint caches', async () => {
+    const cacheDirectory = await mkdtemp(join(tmpdir(), 'vue-doctor-selected-contracts-'))
+    fixtureRoots.push(cacheDirectory)
+    const evidence = await createFixture({
+      'web-types.json': JSON.stringify({
+        contributions: { html: { elements: [{ name: 'original-button', attributes: [{ name: 'hint' }] }] } }
+      }),
+      'index.d.ts': `export { OriginalButton as PublicButton } from './button'
+export declare class Field { $props: { value: number } }
+export declare class Other { $props: { open: boolean } }`,
+      'button.d.ts': 'export declare class OriginalButton { $props: { label: string } }'
+    }, { types: './index.d.ts', 'web-types': './web-types.json' })
+    Object.assign(evidence, { runtime: false, cache: true, cacheDirectory })
+    const [button, field] = await Promise.all([
+      extractComponentLibraryContracts(evidence, new Set(['original-button'])),
+      extractComponentLibraryContracts(evidence, new Set(['Field']))
+    ])
+    const selected = button.components.get('original-button')!
+    expect(button.components.get('PublicButton')).toBe(selected)
+    expect([...selected.props.entries.keys()].sort()).toEqual(['hint', 'label'])
+    expect(button.components.has('Field')).toBe(false)
+    expect(field.components.get('Field')?.props.entries.has('value')).toBe(true)
+    expect(field.components.has('Other')).toBe(false)
+    const fullKey = await createContractCacheKey(evidence)
+    expect(await readContractCache(fullKey!, cacheDirectory)).toBeUndefined()
+    const hot = await extractComponentLibraryContracts(evidence, new Set(['original-button']))
+    expect(hot).toEqual(button)
+    await writeFile(join(evidence.package.packageRoot!, 'button.d.ts'), 'export declare class OriginalButton { $props: { title: string } }')
+    const changed = await extractComponentLibraryContracts(evidence, new Set(['original-button']))
+    expect([...changed.components.get('PublicButton')!.props.entries.keys()].sort()).toEqual(['hint', 'title'])
+    const full = await extractComponentLibraryContracts(evidence)
+    expect(full.components.get('Other')?.props.entries.has('open')).toBe(true)
+    expect(changed.components.get('PublicButton')).toEqual(full.components.get('PublicButton'))
+  })
+
+  test('keeps duplicate public names ambiguous and preserves unmatched library availability', async () => {
+    const evidence = await createFixture({
+      'index.d.ts': `export { Widget as First } from './a'
+export { Widget as Second } from './b'`,
+      'a.d.ts': 'export declare class Widget { $props: { first: string } }',
+      'b.d.ts': 'export declare class Widget { $props: { second: string } }'
+    }, { types: './index.d.ts' })
+    evidence.runtime = false
+    const selected = await extractComponentLibraryContracts(evidence, new Set(['First']))
+    expect(selected.components.get('First')?.props.entries.has('first')).toBe(true)
+    expect(selected.components.has('Widget')).toBe(false)
+    const unknown = await extractComponentLibraryContracts(evidence, new Set(['Missing']))
+    expect(unknown.components.size).toBeGreaterThan(0)
+    expect(unknown.components.has('Missing')).toBe(false)
   })
 
   test('shares one canonical contract across a renamed export metadata alias chain', async () => {

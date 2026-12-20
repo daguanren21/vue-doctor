@@ -101,8 +101,8 @@ export function collectDirectImportOrigins(
     }
   }
 
-  const imports = new Map(origins)
-
+  const imports = templateContext ? new Map(origins) : undefined
+  const registrations: AstNode[] = []
   visitAst(program as AstNode, (node) => {
     if (
       node.type === 'VariableDeclarator'
@@ -112,12 +112,15 @@ export function collectDirectImportOrigins(
     ) {
       origins.set(node.id.name, { kind: 'local-import' })
     }
+    if (node.type === 'Property' && propertyName(node.key) === 'components'
+      && isAstNode(node.value) && node.value.type === 'ObjectExpression') {
+      registrations.push(node.value)
+    }
   })
 
-  visitAst(program as AstNode, (node) => {
-    if (node.type !== 'Property' || propertyName(node.key) !== 'components') return
-    const components = node.value
-    if (!isAstNode(components) || components.type !== 'ObjectExpression') return
+  // An option can reference a lazy loader declared later in the program.
+  // Resolve registrations in source order only after collecting all loaders.
+  for (const components of registrations) {
     for (const property of components.properties ?? []) {
       const alias = propertyName(property.key)
       const value = property.value
@@ -129,9 +132,9 @@ export function collectDirectImportOrigins(
       const origin = componentValueOrigin(value, origins)
       if (origin) origins.set(alias, origin)
     }
-  })
+  }
 
-  if (templateContext) {
+  if (templateContext && imports) {
     markComponentsOptionOrigins(program, imports, origins, templateContext.bindings)
     if (templateContext.scriptSetup) {
       for (const binding of templateContext.bindings.scopes[0]?.bindings ?? []) {
@@ -247,10 +250,11 @@ function containsLocalModuleLoad(node: AstNode | undefined): boolean {
   ) {
     return true
   }
-  for (const [key, value] of Object.entries(node)) {
-    if (key === 'parent' || key === 'loc' || key === 'range') continue
+  for (const key in node) {
+    if (key === 'parent' || key === 'loc' || key === 'range' || key === 'tokens' || key === 'comments' || !Object.hasOwn(node, key)) continue
+    const value = node[key as keyof AstNode]
     if (Array.isArray(value)) {
-      if (value.some((child) => isAstNode(child) && containsLocalModuleLoad(child))) return true
+      for (const child of value) if (isAstNode(child) && containsLocalModuleLoad(child)) return true
     } else if (isAstNode(value) && containsLocalModuleLoad(value)) {
       return true
     }
@@ -260,8 +264,9 @@ function containsLocalModuleLoad(node: AstNode | undefined): boolean {
 
 function visitAst(node: AstNode, visit: (node: AstNode) => void): void {
   visit(node)
-  for (const [key, value] of Object.entries(node)) {
-    if (key === 'parent' || key === 'loc' || key === 'range') continue
+  for (const key in node) {
+    if (key === 'parent' || key === 'loc' || key === 'range' || key === 'tokens' || key === 'comments' || !Object.hasOwn(node, key)) continue
+    const value = node[key as keyof AstNode]
     if (Array.isArray(value)) {
       for (const child of value) if (isAstNode(child)) visitAst(child, visit)
     } else if (isAstNode(value)) {

@@ -16,9 +16,19 @@ import type {
 } from '@daguanren21/vue-doctor-source'
 import { analyzeSourceText } from '@daguanren21/vue-doctor-source'
 import { describe, expect, test } from 'vitest'
-import { diagnoseComponentLibraryUsage } from './index.js'
+import { ContractNameIndex, createComponentLibraryCheckTargets, diagnoseComponentLibraryUsage } from './index.js'
 import { diagnoseComponentLibraryUsageResult } from './events.js'
 import type { ComponentUsageContractMatch } from './types.js'
+
+test('exact contract names win over normalized collisions, scoped to each dimension', () => {
+  const names = new ContractNameIndex()
+  const props = new Map([['model-value', 'first'], ['modelValue', 'exact']])
+  const events = new Map([['modelValue', 'event']])
+  expect(names.get(props, 'model_value')).toBe('first')
+  expect(names.get(props, 'modelValue')).toBe('exact')
+  expect(names.get(events, 'Model:Value')).toBe('event')
+  expect(names.get(props, 'absent')).toBeUndefined()
+})
 
 const contractFile = '/project/node_modules/example-ui/web-types.json'
 const sourceFile = '/project/src/App.vue'
@@ -1018,6 +1028,31 @@ const config = { known: 1, ...runtimeValue }
         line
       })])
     })))
+  })
+
+  test('matches contract skips to the affected binding without counting directive companions', () => {
+    const matches = [createMatch({
+      props: knownDimension<PropContract>([
+        ['hintText', { name: 'hintText' }],
+        ['showHint', { name: 'showHint', types: [{ kind: 'boolean' }] }]
+      ])
+    }, {
+      directives: [loadingDirective],
+      props: [
+        { ...unsupportedProp, name: 'element-loading-text' },
+        { ...unsupportedProp, name: 'hint-text', loc: { line: 4, column: 5 } },
+        { ...unsupportedProp, name: 'show-hint', loc: { line: 5, column: 5 } }
+      ]
+    })]
+    const { skippedChecks } = diagnoseComponentLibraryUsageResult({ matches })
+    const result = createComponentLibraryCheckTargets({ matches, rules: {}, componentSkippedChecks: skippedChecks })
+
+    expect(result.targets.get('component-prop-unsupported')).toHaveLength(2)
+    expect(result.targets.get('component-prop-type-mismatch')).toEqual([
+      { file: sourceFile, checked: false, skip: expect.objectContaining({ ruleCode: 'component-prop-type-mismatch' }) },
+      { file: sourceFile, checked: true }
+    ])
+    expect([...result.skippedChecks]).toEqual(skippedChecks)
   })
 
   test('suppresses loading companion attributes only with the loading directive', () => {

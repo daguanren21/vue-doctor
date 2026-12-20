@@ -64,32 +64,40 @@ export function finalizeDoctorReport(
 }
 
 function finalizeDiagnostics(diagnostics: readonly Diagnostic[], root: string): Diagnostic[] {
-  const finalized = diagnostics.map((diagnostic) => {
-    const primaryLocation = createPrimaryLocation(diagnostic, root)
+  // The same file recurs in primary locations, evidence, IDs and deduplication
+  // keys. Keep normalization local to this report and its checkout root.
+  const paths = new Map<string, string>()
+  const path = (file: string) => {
+    let normalized = paths.get(file)
+    if (normalized === undefined) {
+      normalized = normalizePath(root, file)
+      paths.set(file, normalized)
+    }
+    return normalized
+  }
+  const unique = new Map<string, Diagnostic>()
+  for (const diagnostic of diagnostics) {
+    const primaryLocation = createPrimaryLocation(diagnostic, root, path)
     const normalized: Diagnostic = {
       ...diagnostic,
       fixes: diagnostic.fixes.map((fix) => ({ ...fix, kind: 'suggestion' as const })),
       ...(primaryLocation ? { primaryLocation } : {})
     }
-    return {
-      ...normalized,
-      id: createDiagnosticId(normalized, root)
+    const key = exactDiagnosticKey(normalized, path)
+    if (!unique.has(key)) {
+      normalized.id = createDiagnosticId(normalized, root, path)
+      unique.set(key, normalized)
     }
-  })
-
-  const unique = new Map<string, Diagnostic>()
-  for (const diagnostic of finalized) {
-    const key = exactDiagnosticKey(diagnostic, root)
-    if (!unique.has(key)) unique.set(key, diagnostic)
   }
   return [...unique.values()]
 }
 
-function createPrimaryLocation(diagnostic: Diagnostic, root: string): DiagnosticPrimaryLocation | undefined {
+function createPrimaryLocation(diagnostic: Diagnostic, root: string, path: (file: string) => string): DiagnosticPrimaryLocation | undefined {
   const explicit = diagnostic.primaryLocation
-  const evidence = selectPrimaryEvidence(diagnostic, root)
-  const file = explicit?.file || diagnostic.file || evidence?.file
-  if (!file) return undefined
+  const evidence = explicit?.file ? undefined : selectPrimaryEvidence(diagnostic, root, path)
+  const rawFile = explicit?.file || diagnostic.file || evidence?.file
+  if (!rawFile) return undefined
+  const file = path(rawFile)
 
   const explicitStart = validPosition(explicit?.start)
   const evidenceStart = validPosition(evidence?.line === undefined
@@ -98,7 +106,7 @@ function createPrimaryLocation(diagnostic: Diagnostic, root: string): Diagnostic
   // A producer-supplied location is one atomic fact. Never graft coordinates
   // from evidence for another file onto an explicit file-only location.
   const start = explicit?.file ? explicitStart : evidenceStart
-  if (!start) return { file: normalizePath(root, file), precision: 'file' }
+  if (!start) return { file, precision: 'file' }
 
   const rawEnd = explicit?.file
     ? explicit.end
@@ -110,28 +118,28 @@ function createPrimaryLocation(diagnostic: Diagnostic, root: string): Diagnostic
     { line: end.line, column: end.column },
     { line: start.line, column: start.column }
   )) {
-    return { file: normalizePath(root, file), start, end, precision: 'range' }
+    return { file, start, end, precision: 'range' }
   }
   if (start.column !== undefined) {
-    return { file: normalizePath(root, file), start, precision: 'point' }
+    return { file, start, precision: 'point' }
   }
-  return { file: normalizePath(root, file), start, precision: 'line' }
+  return { file, start, precision: 'line' }
 }
 
-function selectPrimaryEvidence(diagnostic: Diagnostic, root: string) {
+function selectPrimaryEvidence(diagnostic: Diagnostic, root: string, path: (file: string) => string) {
   const withLocation = diagnostic.evidence.filter((item) => item.file || item.line !== undefined)
   const eligible = diagnostic.file
     ? withLocation.filter((item) => (
-        !item.file || normalizePath(root, item.file) === normalizePath(root, diagnostic.file!)
+        !item.file || item.file === diagnostic.file || path(item.file) === path(diagnostic.file!)
       ))
     : withLocation
   const candidates = eligible.some((item) => item.line !== undefined)
     ? eligible.filter((item) => item.line !== undefined)
     : eligible
-  return [...candidates].sort((left, right) => (
+  return candidates.sort((left, right) => (
     (left.line ?? Number.MAX_SAFE_INTEGER) - (right.line ?? Number.MAX_SAFE_INTEGER)
     || (left.column ?? Number.MAX_SAFE_INTEGER) - (right.column ?? Number.MAX_SAFE_INTEGER)
-    || compareText(left.file ? normalizePath(root, left.file) : '', right.file ? normalizePath(root, right.file) : '')
+    || compareText(left.file ? path(left.file) : '', right.file ? path(right.file) : '')
     || compareText(left.kind, right.kind)
     || compareText(
       left.message ? normalizeFactText(left.message, root) : '',
@@ -157,11 +165,11 @@ function positionAtOrAfter(end: { line: number; column: number }, start: { line:
   return end.line > start.line || (end.line === start.line && end.column >= start.column)
 }
 
-function createDiagnosticId(diagnostic: Diagnostic, root: string) {
+function createDiagnosticId(diagnostic: Diagnostic, root: string, path: (file: string) => string) {
   const evidence = diagnostic.evidence
     .map(({ git: _git, ...item }) => ({
       ...item,
-      ...(item.file ? { file: normalizePath(root, item.file) } : {}),
+      ...(item.file ? { file: path(item.file) } : {}),
       ...(item.message ? { message: normalizeFactText(item.message, root) } : {})
     }))
     .sort((left, right) => compareText(canonicalStringify(left), canonicalStringify(right)))
@@ -175,14 +183,14 @@ function createDiagnosticId(diagnostic: Diagnostic, root: string) {
   return `vd1:${digest}`
 }
 
-function exactDiagnosticKey(diagnostic: Diagnostic, root: string) {
+function exactDiagnosticKey(diagnostic: Diagnostic, path: (file: string) => string) {
   const { id: _id, ...withoutId } = diagnostic
   return canonicalStringify({
     ...withoutId,
-    ...(withoutId.file ? { file: normalizePath(root, withoutId.file) } : {}),
+    ...(withoutId.file ? { file: path(withoutId.file) } : {}),
     evidence: withoutId.evidence.map((item) => ({
       ...item,
-      ...(item.file ? { file: normalizePath(root, item.file) } : {})
+      ...(item.file ? { file: path(item.file) } : {})
     })).sort((left, right) => compareText(canonicalStringify(left), canonicalStringify(right)))
   })
 }
