@@ -1128,6 +1128,15 @@ const m = useModel()
     ]))
   })
 
+  test.each([true, false])('checks nearby hydration reasons on syntax-only scans (reason: %s)', withReason => {
+    const file = '/project/src/App.vue'
+    const reason = '<!-- hydration mismatch reason: client time -->'
+    const source = `<template>${withReason ? '' : reason}${' '.repeat(200)}${withReason ? reason : ''}<span data-allow-mismatch>x</span></template>`
+    const parsed = parseVueSource(source, file, undefined, 'syntax-only')
+    const diagnostics = diagnoseVueSource({ file, parsed, source })
+    expect(diagnostics.filter(item => item.code === 'vue-data-allow-mismatch-surgical')).toHaveLength(withReason ? 0 : 1)
+  })
+
   test('reports bare data-allow-mismatch without reason', () => {
     expect(diagnose('<template><span data-allow-mismatch>x</span></template>')).toEqual(expect.arrayContaining([
       expect.objectContaining({ code: 'vue-data-allow-mismatch-surgical', severity: 'warning' })

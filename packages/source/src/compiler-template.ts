@@ -121,6 +121,8 @@ function children(nodes: readonly Child[], offset: number, fragments: Fragment[]
       const variables: { id: Alias }[] = []
       let fragment: Fragment | undefined
       for (const prop of node.props) {
+        // Hydration diagnostics inspect the source around the attribute range.
+        if (prop.type === 6 && prop.name.toLowerCase() === 'data-allow-mismatch') return
         if (prop.type === 6 ? prop.loc.source.includes('&') : needsTemplateGrammar.test(prop.loc.source)) return
         const projected = attribute(prop, offset)
         if (!projected) {
