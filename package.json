@@ -33,8 +33,11 @@
     "typecheck": "pnpm build && pnpm -r --sort run typecheck",
     "check": "pnpm typecheck && pnpm test && pnpm bench:check",
     "bench": "pnpm build && node bench/doctor-run.bench.mjs",
-    "bench:check": "node bench/doctor-run.bench.mjs --check",
+    "bench:check": "node bench/doctor-run.bench.mjs --check && node bench/inspector-project.bench.mjs --check && node bench/analysis-session.bench.mjs --check && node --expose-gc bench/vite-session.bench.mjs --check",
+    "bench:target": "node bench/target-session.bench.mjs",
     "bench:session": "pnpm build && node bench/analysis-session.bench.mjs",
+    "bench:project": "pnpm build && node bench/inspector-project.bench.mjs",
+    "bench:vite": "pnpm build && node --expose-gc bench/vite-session.bench.mjs",
     "bench:ci": "pnpm build && pnpm bench:check"
   },
   "devDependencies": {

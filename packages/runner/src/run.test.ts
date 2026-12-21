@@ -327,12 +327,18 @@ describe('default Doctor runner', () => {
         coverageStatus: 'partial',
         checks: [expect.objectContaining({ ruleCode: 'no-evidence/check', status: 'unavailable' })]
       }))
+      expect(report.checks?.filter(check => check.rulePack === pack.name)).toEqual([
+        expect.objectContaining({ ruleCode: 'no-evidence/check', status: 'unavailable' })
+      ])
       expect(report.coverage.status).toBe('partial')
       expect(summarizeDoctorReport(report)).toMatchObject({ isClean: false, coverageStatus: 'partial' })
 
       const disabled = await runDoctor({
         root, scope: [], config: { ...config, rules: { 'no-evidence/check': 'off' } }
       })
+      expect(disabled.checks?.filter(check => check.rulePack === pack.name)).toEqual([
+        expect.objectContaining({ ruleCode: 'no-evidence/check', status: 'disabled' })
+      ])
       expect(disabled.coverage.status).toBe('complete')
       expect(summarizeDoctorReport(disabled).isClean).toBe(true)
     } finally {
@@ -557,6 +563,26 @@ defineProps(['runtimeValue'])
     expect(first.skippedChecks?.slice(0, 2).map((check) => check.evidence[0]?.kind))
       .toEqual(['a-kind', 'z-kind'])
     expect(JSON.stringify(second)).toBe(JSON.stringify(first))
+  })
+
+  test('sorts paired skip evidence by canonical JSON without mutating producer arrays', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'vue-doctor-skip-order-'))
+    try {
+      await writeJson(join(root, 'package.json'), {})
+      const file = join(root, 'App.vue')
+      const skips = [2, 10, 1].map(line => ({
+        ruleCode: 'order/check', reason: 'partial-contract' as const, required: true, file,
+        evidence: [{ kind: 'source', file, line, message: 'usage' }, { kind: 'contract', file, message: 'missing' }]
+      }))
+      const result = await runDoctor({ root, config: { gitAttribution: false, rulePacks: [{
+        name: 'order', rules: [{ code: 'order/check', title: 'Order', description: 'Evidence order' }],
+        run: () => ({ diagnostics: [], skippedChecks: skips })
+      }] } })
+      expect(result.skippedChecks?.map(skip => skip.evidence[1]?.line)).toEqual([1, 10, 2])
+      expect(skips.map(skip => skip.evidence[0]?.line)).toEqual([2, 10, 1])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 
   test('records required Vue checks skipped by a failed source block', async () => {

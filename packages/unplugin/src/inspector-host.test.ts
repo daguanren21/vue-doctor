@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { expect, test, vi } from 'vitest'
 import type { DoctorReport } from '@daguanren21/vue-doctor-core'
+import type { InspectorBackendOptions } from '@daguanren21/vue-doctor-inspector/host'
 
 const host = vi.hoisted(() => {
   const backend = {
@@ -11,7 +12,7 @@ const host = vi.hoisted(() => {
   }
   return {
     backend,
-    createBackend: vi.fn(() => backend),
+    createBackend: vi.fn((_options: InspectorBackendOptions) => backend),
     createHost: vi.fn(async () => ({ ...backend, hub: { close: vi.fn(async () => {}) }, closeTransport: vi.fn(async () => {}), nodeMiddleware: vi.fn() }))
   }
 })
@@ -51,6 +52,52 @@ test('native DevTools installs one definition and reuses the initial analysis fo
   expect(host.backend.close).toHaveBeenCalledTimes(1)
   expect(close).toHaveBeenCalledTimes(1)
   expect(fixture.watcher.listenerCount('all')).toBe(0)
+})
+
+test('watch events and explicit reruns supersede older reads without dropping unrelated facts', async () => {
+  vi.clearAllMocks()
+  const fixture = server()
+  const invalidate = vi.fn()
+  const runDoctor = vi.fn(async () => report)
+  const plugin = createVueDoctorPlugin({}, {
+    runDoctor,
+    createAnalysisSession: () => ({ run: runDoctor, invalidate, close: async () => {} })
+  })
+  await (plugin.configureServer as Function)(fixture)()
+  const { run, getReport } = host.createBackend.mock.calls[0]![0]
+  fixture.watcher.emit('all', 'change', '/fixture/App.vue')
+  await run!()
+  expect(invalidate.mock.calls).toEqual([['/fixture/App.vue'], [[]]])
+
+  fixture.watcher.emit('error', new Error('watch limit reached'))
+  const first = getReport!()
+  expect(getReport!()).toBe(first)
+  const forced = run!()
+  expect(forced).not.toBe(first)
+  expect(getReport!()).toBe(forced)
+  await Promise.all([first, forced])
+  expect(invalidate.mock.calls.slice(2)).toEqual([[], []])
+  await (plugin.closeBundle as Function)()
+  expect(fixture.watcher.listenerCount('error')).toBe(0)
+  expect(fixture.watcher.listenerCount('close')).toBe(0)
+})
+
+test.each(['active', 'missing'] as const)('concurrent fallback reads share only their generation with watcher %s', async state => {
+  vi.clearAllMocks()
+  const fixture = server()
+  const runDoctor = vi.fn(async () => report)
+  const plugin = createVueDoctorPlugin({}, { runDoctor })
+  await (plugin.configureServer as Function)(state === 'active' ? fixture : { ...fixture, watcher: undefined })()
+  const { run, getReport } = host.createBackend.mock.calls[0]![0]
+  const first = getReport!()
+  expect(getReport!()).toBe(first)
+  const forced = run!()
+  expect(forced).not.toBe(first)
+  expect(getReport!()).toBe(forced)
+  await Promise.all([first, forced])
+  await getReport!()
+  expect(runDoctor).toHaveBeenCalledTimes(4)
+  await (plugin.closeBundle as Function)()
 })
 
 test('a late native host closes only the fallback transport while keeping its backend', async () => {

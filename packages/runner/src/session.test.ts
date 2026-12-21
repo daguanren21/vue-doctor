@@ -31,6 +31,22 @@ function report(root: string, marker: string): DoctorReport {
 }
 
 describe('Doctor analysis session', () => {
+  test('isolates the published report from its producer and each mutable reader', async () => {
+    const produced = report('/project', 'snapshot')
+    const session = createDoctorAnalysisSession({}, { runGeneration: async () => produced })
+    try {
+      const snapshot = await session.run()
+      produced.project.uiLibraries.push('producer')
+      expect(Object.isFrozen(snapshot.project.uiLibraries)).toBe(true)
+      const first = session.getLatestReport()!
+      first.project.uiLibraries.push('reader')
+      expect(snapshot.project.uiLibraries).toEqual([])
+      expect(session.getLatestReport()?.project.uiLibraries).toEqual([])
+    } finally {
+      await session.close()
+    }
+  })
+
   test('deduplicates only an active generation and reruns after completion', async () => {
     let release: (() => void) | undefined
     const runGeneration = vi.fn(async (_options, context) => {

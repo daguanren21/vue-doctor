@@ -101,6 +101,7 @@ function collectLexicalConstants(
       if (id?.type === 'Identifier') declarations.set(String(id.name), declaration)
     }
   }
+  if (!declarations.size && !functions?.size && !inherited.size) return new Map()
   const aliases = new Map<string, Node>()
   const invalid = new Set<string>()
   const collectAliases = (node: Node) => {
@@ -111,7 +112,11 @@ function collectLexicalConstants(
     if (aliases.has(name)) invalid.add(name)
     else aliases.set(name, node)
   }
-  walk(program, collectAliases)
+  let hasIteration = false
+  walk(program, (node) => {
+    if (node.type === 'ForOfStatement') hasIteration = true
+    collectAliases(node)
+  })
   walk(additionalUsage, collectAliases)
   const trackedNames = new Set([...inherited.keys(), ...aliases.keys(), ...(functions?.keys() ?? [])])
   const dependencies = new Map<string, Set<string>>()
@@ -165,7 +170,7 @@ function collectLexicalConstants(
   }
   walk(program, inspect)
   walk(additionalUsage, inspect)
-  invalidateIterationSources(program, additionalUsage, invalidateReferences, transparent)
+  if (hasIteration) invalidateIterationSources(program, additionalUsage, invalidateReferences, transparent)
   // Aliases share mutable objects: uncertainty propagates both to the source and its dependents.
   let changed = true
   while (changed) {
@@ -245,6 +250,7 @@ export function collectOptionsConstants(program: unknown, additionalUsage?: unkn
     transparent.add(last)
     factories.set(name, { body, returned: last.argument, parameters: factory.params })
   }
+  if (!factories.size) return new Map()
   const moduleConstants = collectLexicalConstants(program, undefined, undefined, transparent)
   const exposed = new Map<string, StaticKnowledge>()
   for (const [name, factory] of factories) {
@@ -257,6 +263,7 @@ export function collectOptionsConstants(program: unknown, additionalUsage?: unkn
     for (const [key, knowledge] of Object.entries(returned.properties ?? {})) exposed.set(key, knowledge)
   }
 
+  if (!exposed.size) return exposed
   const invalid = new Set<string>()
   const invalidateInstance = (value: unknown) => {
     const visit = (value: unknown) => {
@@ -275,11 +282,17 @@ export function collectOptionsConstants(program: unknown, additionalUsage?: unkn
           return
         }
       }
-      for (const [key, child] of Object.entries(node)) if (!['parent', 'tokens', 'comments', 'references', 'variables'].includes(key)) visit(child)
+      for (const key in node) {
+        if (skippedKeys[key] === true || !Object.hasOwn(node, key)) continue
+        const child = node[key]
+        if (child && typeof child === 'object') visit(child)
+      }
     }
     visit(value)
   }
+  let hasIteration = false
   walk(program, (node) => {
+    if (node.type === 'ForOfStatement') hasIteration = true
     if (transparent.has(node)) return
     if (node.type === 'AssignmentExpression') {
       invalidateInstance(node.left)
@@ -299,9 +312,10 @@ export function collectOptionsConstants(program: unknown, additionalUsage?: unkn
       }
     }
   })
-  invalidateIterationSources(program, additionalUsage, invalidateInstance, transparent)
+  if (hasIteration) invalidateIterationSources(program, additionalUsage, invalidateInstance, transparent)
   const templateConstants = collectLexicalConstants({ body: [] }, additionalUsage, exposed)
   for (const name of exposed.keys()) if (!templateConstants.has(name)) invalid.add(name)
+  if (!invalid.size) return exposed
   // Two returned fields may share a mutable object, including nested aliases.
   const affected = new Set<StaticKnowledge>()
   const collectKnowledge = (knowledge: StaticKnowledge | undefined, target: Set<StaticKnowledge>) => {
@@ -326,10 +340,6 @@ function invalidateIterationSources(
   invalidateSource: (value: unknown) => void,
   transparent: ReadonlySet<unknown>
 ) {
-  let hasIteration = false
-  walk(program, (node) => { if (node.type === 'ForOfStatement') hasIteration = true })
-  if (!hasIteration) return
-
   const facts = collectScriptBindingFacts(program)
   const dependencies = new Map<LexicalBindingFact, Set<LexicalBindingFact>>()
   const sources = new Map<LexicalBindingFact, unknown[]>()
@@ -441,6 +451,13 @@ function walkAssignmentTargets(value: unknown, visit: (node: Node) => void) {
   else if (['TSAsExpression', 'TSSatisfiesExpression', 'TSNonNullExpression', 'ChainExpression', 'TSTypeAssertion', 'VExpressionContainer'].includes(node.type ?? '')) walkAssignmentTargets(node.expression, visit)
 }
 
+const skippedKeys: Readonly<Record<string, true>> = {
+  parent: true, loc: true, range: true, tokens: true, comments: true, references: true, variables: true
+}
+export const skippedRuntimeKeys: Readonly<Record<string, true>> = {
+  ...skippedKeys, typeAnnotation: true, typeParameters: true, typeArguments: true, returnType: true
+}
+
 /** Walk runtime references, not property spellings, labels, or declaration bindings. */
 export function walkReferences(
   value: unknown,
@@ -459,12 +476,14 @@ export function walkReferences(
     return
   }
   if (node.type === 'ImportDeclaration') return
-  for (const [key, child] of Object.entries(node)) {
-    if (['parent', 'tokens', 'comments', 'references', 'variables', 'typeAnnotation', 'typeParameters', 'typeArguments', 'returnType'].includes(key)) continue
+  const functionNode = node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression'
+  for (const key in node) {
+    if (skippedRuntimeKeys[key] === true || key === 'label' || !Object.hasOwn(node, key)) continue
+    const child = node[key]
+    if (!child || typeof child !== 'object') continue
     if (key === 'key' && ['Property', 'MethodDefinition', 'PropertyDefinition'].includes(node.type ?? '') && !node.computed) continue
     if (key === 'property' && node.type === 'MemberExpression' && !node.computed) continue
-    if (key === 'label' || (key === 'exported' && node.type === 'ExportSpecifier')) continue
-    const functionNode = ['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression'].includes(node.type ?? '')
+    if (key === 'exported' && node.type === 'ExportSpecifier') continue
     const declarationBinding = (key === 'id' && ['VariableDeclarator', 'FunctionDeclaration', 'FunctionExpression', 'ClassDeclaration', 'ClassExpression'].includes(node.type ?? ''))
       || (key === 'params' && functionNode) || (key === 'param' && node.type === 'CatchClause')
     const expression = (key === 'right' && node.type === 'AssignmentPattern')
@@ -478,7 +497,9 @@ function walk(value: unknown, visit: (node: Node) => void) {
   if (Array.isArray(value)) { for (const child of value) walk(child, visit); return }
   const node = value as Node
   if (typeof node.type === 'string') visit(node)
-  for (const [key, child] of Object.entries(node)) {
-    if (!['parent', 'tokens', 'comments', 'references', 'variables'].includes(key)) walk(child, visit)
+  for (const key in node) {
+    if (skippedKeys[key] === true || !Object.hasOwn(node, key)) continue
+    const child = node[key]
+    if (child && typeof child === 'object') walk(child, visit)
   }
 }

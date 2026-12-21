@@ -22,6 +22,28 @@ function diagnoseWithoutVueVersion(source: string) {
 }
 
 describe('Vue core diagnostics', () => {
+  test('rebuilds script traversal when a caller edits an existing program', () => {
+    const file = '/project/src/Counter.vue'
+    const source = `<script setup>import { ref } from 'vue'; const count = ref(0); const next = count + 1</script>`
+    const parsed = parseVueSource(source, file)
+    const run = () => diagnoseVueSource({ file, parsed, source }).map(item => item.code)
+    expect(run()).toContain('vue-ref-as-operand')
+    const program = parsed.scriptPrograms[0] as { body: unknown[] }
+    program.body.pop()
+    expect(run()).not.toContain('vue-ref-as-operand')
+  })
+
+  test('resolves calls anew when the same AST is diagnosed with different auto-imports', () => {
+    const file = '/project/src/App.vue'
+    const source = '<script setup>const n = makeRef(0); const x = n + 1</script>'
+    const parsed = parseVueSource(source, file)
+    const codes = (autoImports: Array<{ local: string; imported: string }>) =>
+      diagnoseVueSource({ file, source, parsed, autoImports }).map(item => item.code)
+    expect(codes([])).not.toContain('vue-ref-as-operand')
+    expect(codes([{ local: 'makeRef', imported: 'ref' }])).toContain('vue-ref-as-operand')
+    expect(codes([])).not.toContain('vue-ref-as-operand')
+  })
+
   test('does not emit version-dependent diagnostics when Vue version evidence is unavailable', () => {
     const diagnostics = diagnoseWithoutVueVersion(`<script setup>
 import { computed, ref, watch } from 'vue'
@@ -1106,6 +1128,15 @@ const m = useModel()
     ]))
   })
 
+  test.each([true, false])('checks nearby hydration reasons on syntax-only scans (reason: %s)', withReason => {
+    const file = '/project/src/App.vue'
+    const reason = '<!-- hydration mismatch reason: client time -->'
+    const source = `<template>${withReason ? '' : reason}${' '.repeat(200)}${withReason ? reason : ''}<span data-allow-mismatch>x</span></template>`
+    const parsed = parseVueSource(source, file, undefined, 'syntax-only')
+    const diagnostics = diagnoseVueSource({ file, parsed, source })
+    expect(diagnostics.filter(item => item.code === 'vue-data-allow-mismatch-surgical')).toHaveLength(withReason ? 0 : 1)
+  })
+
   test('reports bare data-allow-mismatch without reason', () => {
     expect(diagnose('<template><span data-allow-mismatch>x</span></template>')).toEqual(expect.arrayContaining([
       expect.objectContaining({ code: 'vue-data-allow-mismatch-surgical', severity: 'warning' })
@@ -1377,6 +1408,24 @@ const same = toRaw(state) === state
       (diagnostic) => diagnostic.code === 'vue-to-raw-long-lived'
     )).toHaveLength(1)
   })
+  test('recognizes aliased, namespace and auto-imported calls across scope-sensitive rules', () => {
+    const file = '/project/src/App.vue'
+    const source = `<script setup>
+import * as Vue from 'vue'
+import { provide as publish } from 'vue'
+publish('theme', 1)
+Vue.provide('theme', 2)
+function expose(state) { return raw(state) }
+function local(raw, publish) { publish('theme', 3); return raw(state) }
+</script>`
+    const diagnostics = diagnoseVueSource({
+      file, source, parsed: parseVueSource(source, file),
+      autoImports: [{ local: 'raw', imported: 'toRaw' }]
+    })
+    expect(diagnostics.filter(item => item.code === 'vue-duplicate-provide-key')).toHaveLength(1)
+    expect(diagnostics.filter(item => item.code === 'vue-to-raw-long-lived')).toHaveLength(1)
+  })
+
   test('reports duplicate provide keys within one setup scope', () => {
     const diagnostics = diagnoseForVue(`<script setup>
 import { provide } from 'vue'

@@ -1,4 +1,4 @@
-import { resolveVueVersion, type PackageResolution, type ProjectContext } from '@daguanren21/vue-doctor-core'
+import { resolveVueVersion, type PackageResolution, type ProjectContext, type ProjectPackageContext } from '@daguanren21/vue-doctor-core'
 import type { VueComponentUsage } from '@daguanren21/vue-doctor-source'
 
 const builtinExports: Record<string, true> = {
@@ -9,10 +9,18 @@ const reservedTags: Record<string, true> = {
   transition: true, 'transition-group': true, 'keep-alive': true, teleport: true, suspense: true
 }
 
+export function indexTargetPackages(projectContext: ProjectContext | undefined) {
+  const owners = new Map<string, ProjectPackageContext>()
+  for (const pkg of projectContext?.packages ?? []) {
+    for (const file of pkg.targetFiles) if (!owners.has(file)) owners.set(file, pkg)
+  }
+  return owners
+}
+
 /** A same-named import is not proof of ownership when compiler precedence is unknown. */
 export function frameworkComponentOwnership(
   usage: VueComponentUsage,
-  projectContext: ProjectContext | undefined
+  owner: ProjectPackageContext | undefined
 ): 'framework' | 'unresolved' | 'other' {
   // Vue 3 resolves these exact compiler-reserved tags before setup bindings and
   // registrations. A static `is="vue:Other"` redirect precedes that resolution.
@@ -23,7 +31,7 @@ export function frameworkComponentOwnership(
   const importedPackage = origin?.kind === 'direct-import' && origin.templateBinding && !origin.package?.subpath
     && Object.hasOwn(builtinExports, origin.importedName ?? '') ? origin.package?.packageName : undefined
   if (!reserved && !importedPackage) return 'other'
-  const inventory = projectContext?.packages.find((item) => item.targetFiles.includes(usage.file))?.inventory
+  const inventory = owner?.inventory
   const major = inventory?.vue?.canonicalName === 'vue' ? resolveVueVersion(inventory.vue.installedVersion)?.major : undefined
   if (reserved && major === undefined) return 'unresolved'
   if (!inventory || major !== 3) return 'other'

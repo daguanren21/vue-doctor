@@ -18,6 +18,7 @@ import type {
 import { analyzeSourceText } from '@daguanren21/vue-doctor-source'
 import { describe, expect, test } from 'vitest'
 import { createBuiltinDoctorChecks } from './builtin-checks.js'
+import { checkComponents, type ComponentCheckCache } from './component-checks.js'
 
 function source(...files: VueSourceFileResult[]): VueSourceUsageReport {
   return {
@@ -46,6 +47,30 @@ function check(checks: readonly DoctorRuleCheck[], code: string): DoctorRuleChec
 }
 
 describe('builtin Doctor checks', () => {
+  test('invalidates cached checks on forwarded contract, rule, application and Vue version changes', () => {
+    const match = componentMatch('known')
+    const child = componentMatch('known').contract
+    child.name = 'Child'
+    match.contract.fallthrough.attributeTargets = [{ kind: 'component', name: 'Child', file: '/ui/index.js' }]
+    match.contracts = {
+      components: new Map([[match.contract.name, match.contract], ['Child', child]]),
+      sources: [], problems: []
+    }
+    const cache: ComponentCheckCache = { files: new WeakMap(), hits: 0, misses: 0 }
+    const options = { matches: [match], rules: {}, vueVersion: '3.5.0' }
+    const cold = checkComponents(options, cache)
+    expect(cold.diagnostics.some(item => item.code === 'component-prop-unsupported')).toBe(true)
+    expect(checkComponents(options, cache)).toEqual(cold)
+    child.props.entries.set('tone', { name: 'tone' })
+    expect(checkComponents(options, cache).diagnostics.some(item => item.code === 'component-prop-unsupported')).toBe(false)
+    const disabled = checkComponents({ ...options, rules: { 'component-prop-unsupported': 'off' } }, cache)
+    expect(disabled.checks.targets.has('component-prop-unsupported')).toBe(false)
+    checkComponents(options, cache)
+    checkComponents({ ...options, vueVersion: '2.7.16' }, cache)
+    checkComponents({ ...options, vueVersion: '2.7.16', matches: [{ ...match, usage: { ...match.usage, applicationId: 'other' } }] }, cache)
+    expect(cache).toMatchObject({ hits: 1, misses: 6 })
+  })
+
   test('does not invent work or duplicate checks for a zero-target scan', () => {
     const result = createBuiltinDoctorChecks({
       source: source(),
@@ -167,6 +192,48 @@ describe('builtin Doctor checks', () => {
         reason: 'parse-failed'
       })
     ]))
+  })
+
+  test('counts unique checked and blocked files while retaining rule and evidence order', () => {
+    const partial = file('src/Partial.vue', [
+      { kind: 'script-setup', status: 'available' },
+      { kind: 'script', status: 'failed', message: 'Bad script' }
+    ])
+    const unknown = file('src/Unknown.vue', [
+      { kind: 'template', status: 'failed', message: 'Bad template' },
+      { kind: 'script-setup', status: 'failed', message: 'Bad setup' },
+      { kind: 'script', status: 'failed', message: 'Bad script' }
+    ])
+    const result = createBuiltinDoctorChecks({
+      source: source(partial, unknown, partial),
+      matches: [],
+      rules: {},
+      vueVersion: '3.5.13',
+      vueVersions: { [unknown.file]: undefined }
+    })
+
+    const codes = ['vue-watch-once-unsupported', 'vue-watch-numeric-deep-unsupported']
+    for (const code of codes) {
+      expect(check(result.checks, code)).toMatchObject({
+        status: 'partial',
+        files: 1,
+        reason: '1 file(s) checked; 2 applicable file(s) lacked required evidence.'
+      })
+    }
+    expect(result.skippedChecks.filter((skip) => codes.includes(skip.ruleCode))
+      .map((skip) => [skip.ruleCode, skip.file, skip.reason])).toEqual([
+      [codes[0], partial.file, 'parse-failed'],
+      [codes[0], unknown.file, 'parse-failed'],
+      [codes[1], partial.file, 'parse-failed'],
+      [codes[1], unknown.file, 'parse-failed']
+    ])
+    const crossBlock = result.skippedChecks.find((skip) => skip.ruleCode === 'vue-use-template-ref-missing')
+    expect(crossBlock?.evidence.map((item) => item.message)).toEqual([
+      'script block: Bad script',
+      'script-setup block: Bad setup',
+      'template block: Bad template',
+      expect.stringContaining('Vue version evidence')
+    ])
   })
 
   test('does not turn omitted block kinds in plain script files into unavailable targets', () => {

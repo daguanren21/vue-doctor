@@ -1,9 +1,10 @@
-import { lstat, readFile, readdir, realpath } from 'node:fs/promises'
-import { relative, sep } from 'node:path'
+import { lstat, readFile, readdir, readlink, realpath } from 'node:fs/promises'
+import { isAbsolute, join, relative, sep } from 'node:path'
 import { deserialize, serialize } from 'node:v8'
 import { version as typeScriptVersion } from 'typescript-native'
 import {
   createVueDoctorCacheKey,
+  isVueDoctorCacheDisabled,
   readVueDoctorCache,
   removeVueDoctorCache,
   writeVueDoctorCache
@@ -15,7 +16,7 @@ import type {
 } from './types.js'
 
 const contractCacheNamespace = 'contracts-v2'
-const contractAnalyzerVersion = '8'
+const contractAnalyzerVersion = '9'
 const contractCacheFormat = 2
 const maxManifestDependencies = 4096
 
@@ -107,6 +108,7 @@ export async function writeContractCache(
   cacheInputs: DeclarationCacheInputs,
   cacheDirectory: string | undefined
 ): Promise<void> {
+  if (cacheDirectory === undefined && isVueDoctorCacheDisabled()) return
   const manifest = await createManifest(cacheInputs)
   if (!manifest) return
   const payload: ContractCachePayload = {
@@ -272,7 +274,8 @@ async function readReliablePackageIdentity(
       realpath(packageRoot),
       realpath(packageJsonPath)
     ])
-    if (relative(resolvedRoot, resolvedPackageJson).startsWith(`..${sep}`)) return undefined
+    const path = relative(resolvedRoot, resolvedPackageJson)
+    if (path === '..' || path.startsWith(`..${sep}`) || isAbsolute(path)) return undefined
     if (rootStat.isSymbolicLink() && !resolvedRoot.includes(`${sep}node_modules${sep}.pnpm${sep}`)) {
       return undefined
     }
@@ -296,18 +299,11 @@ async function createManifest(
     .sort((left, right) => left.localeCompare(right))
   if (files.length + directories.length > maxManifestDependencies) return undefined
 
-  const dependencies: ContractCacheDependency[] = []
-  for (const path of files) {
-    const fingerprint = await fingerprintFile(path)
-    if (!fingerprint) return undefined
-    dependencies.push({ kind: 'file', path, fingerprint })
-  }
-  for (const path of directories) {
-    const fingerprint = await fingerprintDirectory(path)
-    if (!fingerprint) return undefined
-    dependencies.push({ kind: 'directory', path, fingerprint })
-  }
-
+  const dependencies: ContractCacheDependency[] = [
+    ...files.map(path => ({ kind: 'file' as const, path, fingerprint: '' })),
+    ...directories.map(path => ({ kind: 'directory' as const, path, fingerprint: '' }))
+  ]
+  if (!await fingerprintDependencies(dependencies, 'record')) return undefined
   return {
     dependencies,
     resolutionFingerprint: createVueDoctorCacheKey([
@@ -318,17 +314,31 @@ async function createManifest(
 }
 
 async function validateManifest(manifest: ContractCacheManifest): Promise<boolean> {
-  if (typeof manifest.resolutionFingerprint !== 'string') return false
-  for (const dependency of manifest.dependencies) {
-    if (!dependency || typeof dependency.path !== 'string' || typeof dependency.fingerprint !== 'string') {
-      return false
-    }
-    const current = dependency.kind === 'file'
-      ? await fingerprintFile(dependency.path)
-      : dependency.kind === 'directory'
-        ? await fingerprintDirectory(dependency.path)
-        : undefined
-    if (!current || current !== dependency.fingerprint) return false
+  if (typeof manifest.resolutionFingerprint !== 'string' || manifest.dependencies.length > maxManifestDependencies) return false
+  return fingerprintDependencies(manifest.dependencies, 'validate')
+}
+
+// Limit outstanding reads: a declaration graph can contain thousands of resolution probes.
+async function fingerprintDependencies(
+  dependencies: ContractCacheDependency[],
+  mode: 'record' | 'validate'
+): Promise<boolean> {
+  const batchSize = 8
+  for (let start = 0; start < dependencies.length; start += batchSize) {
+    const batch = dependencies.slice(start, start + batchSize)
+    const matches = await Promise.all(batch.map(async dependency => {
+      if (!dependency || typeof dependency.path !== 'string' || typeof dependency.fingerprint !== 'string') return false
+      const current = dependency.kind === 'file'
+        ? await fingerprintFile(dependency.path)
+        : dependency.kind === 'directory'
+          ? await fingerprintDirectory(dependency.path)
+          : undefined
+      if (!current) return false
+      if (mode === 'validate') return current === dependency.fingerprint
+      dependency.fingerprint = current
+      return true
+    }))
+    if (!matches.every(Boolean)) return false
   }
   return true
 }
@@ -337,26 +347,36 @@ async function fingerprintFile(path: string): Promise<string | undefined> {
   try {
     return createVueDoctorCacheKey(['file', await readFile(path)])
   } catch (error) {
-    return isMissingFileSystemEntry(error) ? 'missing' : undefined
+    return probeFailure(error)
   }
 }
 
 async function fingerprintDirectory(path: string): Promise<string | undefined> {
   try {
     const entries = await readdir(path, { withFileTypes: true })
-    return createVueDoctorCacheKey([
-      'directory',
-      ...entries
-        .map((entry) => `${entry.name}:${entry.isDirectory() ? 'd' : entry.isSymbolicLink() ? 'l' : 'f'}`)
-        .sort((left, right) => left.localeCompare(right))
-    ])
+    const items: string[] = []
+    for (const entry of entries) {
+      if (!entry.isSymbolicLink()) {
+        items.push(`${entry.name}:${entry.isDirectory() ? 'd' : 'f'}`)
+        continue
+      }
+      // A peer link can be retargeted without changing the directory's entry names.
+      const target = await readlink(join(path, entry.name)).catch(() => undefined)
+      if (target === undefined) return undefined
+      items.push(JSON.stringify([entry.name, target]))
+    }
+    return createVueDoctorCacheKey(['directory', ...items.sort()])
   } catch (error) {
-    return isMissingFileSystemEntry(error) ? 'missing' : undefined
+    return probeFailure(error)
   }
 }
 
-function isMissingFileSystemEntry(error: unknown): boolean {
-  return Boolean(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')
+function probeFailure(error: unknown): string | undefined {
+  // An inferred TypeScript project may probe a child of a non-directory.
+  // Record negative lookups, but never cache permission or transient I/O failures.
+  if (!error || typeof error !== 'object' || !('code' in error)) return undefined
+  const { code } = error
+  return code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR' ? code : undefined
 }
 
 function uniqueEvidenceFiles(evidence: ComponentLibraryEvidence): EvidenceFile[] {

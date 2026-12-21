@@ -35,6 +35,17 @@ describe('Vue Doctor cache', () => {
     expect(await readVueDoctorCache('source-v1', key, cacheDirectory)).toBeUndefined()
   })
 
+  test('recreates a cleared namespace during concurrent publication', async () => {
+    const directory = await createCacheDirectory()
+    const keys = ['first', 'second'].map(name => createVueDoctorCacheKey([name]))
+    await writeVueDoctorCache('source-v1', keys[0]!, 'old', directory)
+    await rm(join(directory, 'source-v1'), { recursive: true })
+    await Promise.all(keys.map(key => writeVueDoctorCache('source-v1', key, key, directory)))
+    for (const key of keys) {
+      expect((await readVueDoctorCache('source-v1', key, directory))?.toString()).toBe(key)
+    }
+  })
+
   test('accepts Uint8Array data from another JavaScript realm', async () => {
     const cacheDirectory = await createCacheDirectory()
     const key = createVueDoctorCacheKey(['cross-realm'])

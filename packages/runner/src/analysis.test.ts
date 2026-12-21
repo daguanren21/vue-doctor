@@ -174,6 +174,22 @@ describe('component library analysis', () => {
     expect(result.ownership[0]?.evidence).toBe('registered-plugin')
   })
 
+  test('replaces earlier name ties with only the registered candidates in library order', async () => {
+    const libraries = await Promise.all(['A', 'B', 'C', 'D', 'E'].map(name =>
+      componentLibrary(packageIdentity(`ui-${name}`), [{ name: 'SharedButton' }])))
+    const result = await analyzeComponentLibraries({
+      source: source([usage('SharedButton')], {
+        globalPlugins: ['ui-E', 'ui-C'].map(name => ({
+          file: '/project/src/main.ts', localName: name,
+          package: { specifier: name, packageName: name }
+        }))
+      }),
+      libraries
+    })
+    expect(result.ownership[0]?.status).toBe('ambiguous')
+    expect(result.ownership[0]?.candidates.map(item => item.canonicalName)).toEqual(['ui-C', 'ui-E'])
+  })
+
   test('uses only plugins registered on the component usage application', async () => {
     const firstUi = await componentLibrary(packageIdentity('@fixture/first-ui'), [{ name: 'SharedButton' }])
     const secondUi = await componentLibrary(packageIdentity('@fixture/second-ui'), [{ name: 'SharedButton' }])

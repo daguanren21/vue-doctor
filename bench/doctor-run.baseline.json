@@ -1,6 +1,24 @@
 {
   "schemaVersion": 1,
   "fileCount": 250,
+  "session": {
+    "fileCount": 600,
+    "refreshSamples": 30,
+    "limits": {
+      "coldMs": 5500,
+      "refreshP50Ms": 250,
+      "refreshP95Ms": 300,
+      "peakRssMiB": 1536,
+      "heapGrowthMiB": 10
+    }
+  },
+  "inspector": {
+    "limits": {
+      "medianMs": 500,
+      "projectContextMs": 150,
+      "componentAnalysisMs": 300
+    }
+  },
   "limits": {
     "warmMedianMs": {
       "vue27": 200,

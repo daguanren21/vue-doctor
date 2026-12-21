@@ -175,19 +175,23 @@ function collectDeclaredDependencies(packageJson: PackageJson | undefined): Reco
   }
 }
 
-export function resolveVueVersion(version: string | undefined): ResolvedVueVersion | undefined {
-  if (!version) {
-    return undefined
-  }
+// Consecutive file and component checks usually share one range. Cache only
+// its parsed value, not project state or the mutable object returned to callers.
+let lastRange: string | undefined
+let lastMinimum: SemVer | null = null
 
-  let parsed: SemVer | null
-  try {
-    parsed = minVersion(version)
-  } catch {
-    return undefined
+export function resolveVueVersion(version: string | undefined): ResolvedVueVersion | undefined {
+  if (!version) return undefined
+  if (version !== lastRange) {
+    try {
+      lastMinimum = minVersion(version)
+    } catch {
+      lastMinimum = null
+    }
+    lastRange = version
   }
-  return parsed
-    ? { major: parsed.major, minor: parsed.minor, patch: parsed.patch }
+  return lastMinimum
+    ? { major: lastMinimum.major, minor: lastMinimum.minor, patch: lastMinimum.patch }
     : undefined
 }
 

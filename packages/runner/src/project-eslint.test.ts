@@ -202,6 +202,9 @@ export default [
     expect.objectContaining({ code: 'eslint/no-debugger', file: 'packages/docs/guide.md', severity: 'error' })
   ])
   expect(report.projectContext?.packages.some(item => item.root === child)).toBe(true)
+  const catalogs = await resolveDoctorRuleCatalogs({ root })
+  expect(catalogs.find(catalog => catalog.name === 'eslint')?.rules)
+    .toEqual(report.ruleCatalogs?.find(catalog => catalog.name === 'eslint')?.rules)
 })
 
 test('preserves consuming Vue parser behavior for Vue 2.7 and Vue 3 SFCs', async () => {

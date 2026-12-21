@@ -383,8 +383,11 @@ describe('@daguanren21/vue-doctor-rules', () => {
     )
     const packContext = context([input])
     packContext.source.fileResults = [{
-      file: input.file,
+      file: './Companion.vue',
       blocks: [{ kind: 'template', status: 'available' }]
+    }, {
+      file: input.file,
+      blocks: [{ kind: 'template', status: 'failed' }]
     }]
     const result = await pack.run(packContext)
     expect(invoked).toBe(true)
@@ -581,7 +584,7 @@ describe('@daguanren21/vue-doctor-rules', () => {
       issues: [],
       packages: [{
         root: `${root}/packages/child`,
-        targetFiles: [childFile.file],
+        targetFiles: ['./entry.js'],
         inventory: {
           root: `${root}/packages/child`,
           packages: {},
@@ -591,6 +594,11 @@ describe('@daguanren21/vue-doctor-rules', () => {
         }
       }]
     }
+    mixed.projectContext.packages.push({
+      root,
+      targetFiles: ['packages/child/./entry.js'],
+      inventory: mixed.inventory
+    })
     const mixedResult = await pack.run(mixed)
     expect(visited).toEqual([childFile.file])
     expect(check(mixedResult, 'workspace-applicability/sample')).toMatchObject({ status: 'checked', files: 1 })
@@ -627,8 +635,8 @@ describe('@daguanren21/vue-doctor-rules', () => {
     expect(check(templateOnly, 'empty-input/sample')).toMatchObject({ status: 'not-applicable', files: 0 })
   })
 
-  it('parses identical Oxc inputs once per run and isolates mutable AST clones', async () => {
-    let secondKind: string | undefined
+  it('parses each effective Oxc source type once per block and isolates mutable trees', async () => {
+    const observed: string[] = []
     const pack = defineRules({
       name: 'cache',
       rules: {
@@ -639,17 +647,62 @@ describe('@daguanren21/vue-doctor-rules', () => {
           })
         }),
         observe: defineRule({
-          meta: { title: 'Observe', description: 'Observes the pristine clone.' },
+          meta: { title: 'Observe', description: 'Observes the original declaration.' },
           check: oxcRule({
-            create: () => ({ VariableDeclaration(node) { secondKind = node.kind } })
+            parserOptions: { sourceType: 'module' },
+            create: () => ({ VariableDeclaration(node) { observed.push(node.kind) } })
           })
         })
       }
     })
-    const result = await run(pack, [document('entry.js', 'const value = 1')])
-    expect(parseOxc).toHaveBeenCalledTimes(1)
-    expect(secondKind).toBe('const')
+    const result = await run(pack, [document('entry.js', 'const value = 1'), document('entry.cjs', 'const value = 1')])
+    expect(vi.mocked(parseOxc).mock.calls.map(([, , options]) => options?.sourceType)).toEqual([
+      'module', 'commonjs', 'module'
+    ])
+    expect(observed).toEqual(['const', 'const'])
     expect(result.checks?.map((item) => item.status)).toEqual(['checked', 'checked'])
+  })
+
+  it('reuses a script preflight parse for the primary visitor without sharing its mutations', async () => {
+    const observed: string[] = []
+    const pack = singleRule('companion-cache', oxcRule({
+      create: () => ({
+        VariableDeclaration(node) {
+          observed.push(node.kind)
+          node.kind = 'var'
+        }
+      })
+    }), { requires: { sourceBlocks: ['script-setup'], allSourceBlocks: ['script-setup'] } })
+    const input = document('Script.vue', '<script setup>const value = 1</script>')
+    await run(pack, [input])
+    await run(pack, [input])
+    expect(parseOxc).toHaveBeenCalledTimes(2)
+    expect(observed).toEqual(['const', 'const'])
+  })
+
+  it('keeps parser failures and prerequisite skips in rule order across distinct Babel options', async () => {
+    const visited: string[] = []
+    const meta = { title: 'Decorators', description: 'Checks decorator support.' }
+    const pack = defineRules({
+      name: 'options',
+      rules: {
+        plain: defineRule({ meta, check: babelRule({ create: () => ({}) }) }),
+        missing: defineRule({ meta, check: babelRule({ requires: { types: true }, create: () => ({}) }) }),
+        decorated: defineRule({ meta, check: babelRule({
+          parserOptions: { plugins: ['decorators'] },
+          create: () => ({ Decorator() { visited.push('decorator') } })
+        }) }),
+        again: defineRule({ meta, check: babelRule({ create: () => ({}) }) })
+      }
+    })
+    const result = await run(pack, [document('decorator.js', '@sealed class Example {}')])
+    expect(visited).toEqual(['decorator'])
+    expect(result.skippedChecks.map(({ ruleCode, reason }) => [ruleCode, reason])).toEqual([
+      ['options/plain', 'parse-failed'],
+      ['options/missing', 'missing-capability'],
+      ['options/again', 'parse-failed']
+    ])
+    expect(result.checks?.map(({ status }) => status)).toEqual(['unavailable', 'unavailable', 'checked', 'unavailable'])
   })
 
   it('isolates Babel AST mutation between rules sharing a cached parse', async () => {

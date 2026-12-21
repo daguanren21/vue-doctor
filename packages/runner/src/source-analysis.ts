@@ -1,8 +1,10 @@
 import { extname, resolve } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import {
   createVueDoctorCacheKey,
   isDiagnosticPrimaryLocation,
   isDoctorDiagnosticDomain,
+  isVueDoctorCacheDisabled,
   readVueDoctorCache,
   removeVueDoctorCache,
   writeVueDoctorCache,
@@ -11,8 +13,12 @@ import {
 } from '@daguanren21/vue-doctor-core'
 import { diagnoseVueSource } from '@daguanren21/vue-doctor-rule-pack-vue'
 import {
+  analyzeParsedModule,
   analyzeSourceText,
+  analyzeVueProfiles,
   discoverTargetFiles,
+  parseVueSource,
+  type VueScriptHandoff,
   type AnalyzeSourceTextOptions,
   type SourceAnalysisFact,
   type SourceDocument,
@@ -25,12 +31,26 @@ import {
 import pMap from 'p-map'
 import {
   DoctorSourceWorkspace,
-  type SourceTextFact
+  defaultParallelMinBytes,
+  parallelLimits,
+  resolveMaxThreads,
+  type generationSnapshot,
+  type TargetRead,
+  type TargetReads
 } from './source-workspace.js'
 
-const sourceCacheNamespace = 'source-v38'
-const defaultParallelThreshold = 512
-const defaultParallelMinBytes = 1_000_000
+const sourceCacheNamespace = 'source-v39'
+// Small batches let the host drain work while the worker loads its parser.
+const workerBatchBytes = 128 * 1024
+// Cover parser startup on medium scans without retaining a large project's ASTs in the host.
+const hostBatchBudget = 2 * 1024 * 1024
+const workerBatchFiles = 64
+const cacheWriteConcurrency = 32
+// Keep graph reads responsive without waking the writer for every result.
+const graphWriteConcurrency = 8
+// Limit simultaneously retained JSON strings to ~2 MiB of UTF-16 plus
+// the entry crossing the threshold. A single oversized result still advances.
+const cacheWriteCodeUnits = 1024 * 1024
 const diagnosticSourceExtensions = new Set(['.vue', '.js', '.mjs', '.cjs', '.ts', '.tsx'])
 
 export interface DoctorSourceTask {
@@ -41,6 +61,14 @@ export interface DoctorSourceTask {
 }
 
 export type PreparedSourceDocument = Omit<SourceDocument, 'text'>
+
+interface PendingAnalysis {
+  write?: CacheWrite
+  index: number
+  key: string
+  bytes: number
+  task: DoctorSourceTask
+}
 
 export interface DoctorSourceFileAnalysis {
   fileResult: VueSourceFileResult
@@ -66,6 +94,10 @@ export interface DoctorSourceScan {
   sourceFacts: readonly SourceAnalysisFact[]
 }
 
+export function sourceKeyFor(file: string, version: string | undefined, hash: string, profileKey: string) {
+  return createVueDoctorCacheKey([sourceCacheNamespace, file, version ?? '', hash, profileKey])
+}
+
 export async function scanDoctorSource(options: {
   root?: string
   scope?: DoctorRunOptions['scope']
@@ -79,7 +111,8 @@ export async function scanDoctorSource(options: {
   parallel?: boolean
   analysisProfiles?: readonly AnalyzeSourceTextOptions[]
   workspace?: DoctorSourceWorkspace
-} = {}): Promise<DoctorSourceScan> {
+  scriptHandoff?: VueScriptHandoff
+} = {}, access?: typeof generationSnapshot, targetReads?: TargetReads): Promise<DoctorSourceScan> {
   const root = resolve(options.root ?? options.targetFiles?.root ?? process.cwd())
   const targetFiles = options.targetFiles ?? await discoverTargetFiles({
     root,
@@ -89,19 +122,22 @@ export async function scanDoctorSource(options: {
   const files = targetFiles.files.filter((file) => diagnosticSourceExtensions.has(extname(file)))
   const workspace = options.workspace ?? new DoctorSourceWorkspace()
   const ownsWorkspace = options.workspace === undefined
+  const factCache = workspace.retainFacts ? options.workspace : undefined
+  const useDiskCache = Boolean(options.cacheDirectory) || !isVueDoctorCacheDisabled()
   const startedAt = performance.now()
   let cacheHits = 0
   let cacheMisses = 0
   let usedParallel = false
+  const writer = useDiskCache ? createSourceCacheWriter(options.cacheDirectory) : undefined
 
   try {
     const texts = new Map<string, string>()
     const invalidEncodingFiles = new Set<string>()
-    const facts = new Map<string, SourceTextFact>()
+    const facts = new Map<string, TargetRead>()
     const readFailures = new Map<string, unknown>()
     await pMap(targetFiles.files, async (file) => {
       try {
-        const fact = await workspace.read(file)
+        const fact = await (targetReads?.get(file) ?? workspace.read(file))
         facts.set(file, fact)
         texts.set(file, fact.source)
         if (fact.invalidEncoding) invalidEncodingFiles.add(file)
@@ -110,103 +146,188 @@ export async function scanDoctorSource(options: {
       }
     }, { concurrency: 64 })
 
+    targetReads?.clear()
     const analyses = new Array<DoctorSourceFileAnalysis>(files.length)
-    const pending: Array<{
-      index: number
-      key: string
-      task: DoctorSourceTask
-    }> = []
-    // Probe all resident facts before a disk hit can evict a later target in this scan.
-    const diskLookups: Array<{ index: number; key: string; vueVersion: string | undefined }> = []
-    for (const [index, file] of files.entries()) {
-      const failure = readFailures.get(file)
-      const fact = facts.get(file)
-      if (failure || !fact) {
-        analyses[index] = failedFileAnalysis(file, failure ?? 'Source file could not be read.')
-        continue
+    const profiles = normalizeProfiles(options.analysisProfiles ?? [])
+    const profileKey = JSON.stringify(profiles)
+    let pendingSourceBytes = 0
+    const pending: PendingAnalysis[] = []
+    let reusedModules = 0
+    // Probe resident facts before a disk restore can evict an unread target.
+    function collectMisses() {
+      const misses = []
+      for (let index = 0; index < files.length; index++) {
+        const file = files[index]!
+        const failure = readFailures.get(file)
+        const fact = facts.get(file)
+        if (failure || !fact) {
+          analyses[index] = failedFileAnalysis(file, failure ?? 'Source file could not be read.')
+          continue
+        }
+        const vueVersion = versionForFile(options, file)
+        const key = sourceKeyFor(file, vueVersion, fact.contentHash, profileKey)
+        // Encoding failures are annotated below, so even the runner needs its own
+        // copy for those files. A valid literal U+FFFD can have the same text hash.
+        const snapshot = fact.invalidEncoding ? undefined : access
+        const inMemory = factCache?.getFact(key, snapshot)
+        if (inMemory) {
+          cacheHits++
+          analyses[index] = inMemory
+        } else {
+          misses.push({ file, index, fact, vueVersion, key, snapshot } as const)
+        }
       }
-      const vueVersion = versionForFile(options, file)
-      const key = createVueDoctorCacheKey([
-        sourceCacheNamespace,
-        file,
-        vueVersion ?? '',
-        fact.contentHash,
-        serializeProfiles(options.analysisProfiles)
-      ])
-      const inMemory = workspace.getFact(key)
-      if (inMemory) {
-        cacheHits += 1
-        analyses[index] = inMemory
-        continue
-      }
-      diskLookups.push({ index, key, vueVersion })
+      return misses
     }
-
-    await pMap(diskLookups, async ({ index, key, vueVersion }) => {
-      const file = files[index]!
-      const onDisk = await readSourceCache(key, file, options.cacheDirectory)
+    await pMap(collectMisses(), async ({ file, index, fact, vueVersion, key, snapshot }) => {
+      const prepared = fact.prepared?.key === key ? fact.prepared : undefined
+      const onDisk = prepared
+        ? prepared.bytes === undefined ? undefined : { value: prepared.value, bytes: prepared.bytes }
+        : useDiskCache ? await readSourceCache(key, file, options.cacheDirectory) : undefined
       if (onDisk) {
         cacheHits += 1
-        workspace.setFact(key, file, onDisk)
-        analyses[index] = onDisk
+        factCache?.restoreFact(key, file, onDisk.value, onDisk.bytes, snapshot)
+        analyses[index] = onDisk.value
         return
       }
       cacheMisses += 1
+      if (prepared) {
+        usedParallel = true
+        analyses[index] = prepared.value
+        reusedModules++
+      } else if (fact.scriptContext) {
+        analyses[index] = { ...analyzeParsedModule(fact.scriptContext, fact.source), diagnostics: [], sourceFacts: [] }
+        reusedModules++
+      } else {
+        pendingSourceBytes += fact.bytes
+      }
       pending.push({
         index,
         key,
+        write: prepared?.write ?? (analyses[index] ? writer?.enqueue(key, analyses[index]!) : undefined),
+        bytes: fact.bytes,
         task: {
           file,
-          source: facts.get(file)!.source,
+          source: fact.source,
           ...(vueVersion ? { vueVersion } : {}),
-          ...(options.analysisProfiles?.length
-            ? { analysisProfiles: normalizeProfiles(options.analysisProfiles) }
-            : {})
+          ...(profiles.length ? { analysisProfiles: profiles } : {})
         }
       })
     }, { concurrency: 64 })
 
-    const pendingSourceBytes = pending.reduce((total, item) => (
-      total + Buffer.byteLength(item.task.source, 'utf8')
-    ), 0)
-    const parallel = options.parallel ?? (
-      files.length >= parallelThreshold()
-      && pendingSourceBytes >= parallelMinBytes()
-    )
+    facts.clear()
+    const limits = parallelLimits()
+    const parallel = options.parallel ?? (files.length >= limits.files && pendingSourceBytes >= limits.bytes)
 
-    if (parallel && pending.length > 0) {
-      const batchSize = Math.max(1, Math.ceil(pending.length / 8))
-      const batches: typeof pending[] = []
-      for (let index = 0; index < pending.length; index += batchSize) {
-        batches.push(pending.slice(index, index + batchSize))
-      }
-      await Promise.all(batches.map(async (batch) => {
-        const worker = await workspace.runWorkerTasks(
-          batch.map((item) => item.task),
-          () => batch.map((item) => analyzeDoctorSourceTask(item.task))
-        )
-        usedParallel ||= worker.parallel
-        for (const [index, item] of batch.entries()) {
-          analyses[item.index] = worker.results[index]!
+    // Disk writes follow completion order. LRU admission and reports retain
+    // their original order regardless of worker scheduling.
+    const toParse = reusedModules ? pending.filter(item => !analyses[item.index]) : pending
+    function complete(item: PendingAnalysis, result: DoctorSourceFileAnalysis) {
+      analyses[item.index] = result
+      item.write = writer?.enqueue(item.key, result)
+    }
+    if (parallel && toParse.length > 0) {
+      // A giant SFC is indivisible. Start it early in its own isolate, never on
+      // the editor thread, and leave capacity to drain ordinary files.
+      const large = toParse.filter(item => item.bytes > workerBatchBytes)
+      const regular = large.length ? toParse.filter(item => item.bytes <= workerBatchBytes) : toParse
+      const largeBytes = large.reduce((sum, item) => sum + item.bytes, 0)
+      const regularBytes = pendingSourceBytes - largeBytes
+      const lanes = Math.min(toParse.length, Math.ceil(pendingSourceBytes / defaultParallelMinBytes))
+      const shareHost = lanes > 1 && options.parallel === undefined && regularBytes >= workerBatchBytes
+      // A template-heavy queue can contain many independent, expensive parses
+      // even when its total text would normally justify only one or two lanes.
+      const largeDemand = Math.max(1, Math.ceil(large.length / 3))
+      const workers = Math.min(resolveMaxThreads(), Math.max(largeDemand, lanes - Number(shareHost)))
+      const largeLanes = regularBytes < workerBatchBytes ? workers : Math.max(1, Math.floor(workers / 2))
+      // Keep already-parsed scripts on the host, up to its existing budget.
+      // Partition in place; results are always written by original file index.
+      let reserved = 0
+      let remaining = hostBatchBudget
+      if (shareHost && options.scriptHandoff) {
+        for (let i = 0; i < regular.length; i++) {
+          const item = regular[i]!
+          if (item.bytes > remaining || !options.scriptHandoff.has(item.task.file)) continue
+          regular[i] = regular[reserved]!
+          regular[reserved++] = item
+          remaining -= item.bytes
         }
-      }))
-    } else {
-      for (const item of pending) {
-        analyses[item.index] = analyzeDoctorSourceTask(item.task)
       }
+      let next = reserved
+      let nextLarge = 0
+      const workerLane = async (lane: number) => {
+        while (next < regular.length || (lane < largeLanes && nextLarge < large.length)) {
+          const giant = lane < largeLanes ? large[nextLarge] : undefined
+          const start = next
+          const tasks: DoctorSourceTask[] = []
+          if (giant) {
+            nextLarge++
+            tasks.push(giant.task)
+          } else {
+            let bytes = 0
+            while (next < regular.length && tasks.length < workerBatchFiles) {
+              const item = regular[next]!
+              if (bytes + item.bytes > workerBatchBytes) break
+              tasks.push(item.task)
+              bytes += item.bytes
+              next++
+            }
+          }
+          // ASTs cannot cross the worker boundary. A failed batch reparses its own text.
+          for (const task of tasks) options.scriptHandoff?.discard(task.file)
+          const worker = await workspace.runWorkerTasks(tasks, () => tasks.map(task => analyzeDoctorSourceTask(task)))
+          usedParallel ||= worker.parallel
+          for (let i = 0; i < tasks.length; i++) {
+            complete(giant ?? regular[start + i]!, worker.results[i]!)
+          }
+        }
+      }
+      const hostLane = async () => {
+        let local = 0
+        let deadline = performance.now() + 4
+        while (local < reserved || (next < regular.length && regular[next]!.bytes <= remaining)) {
+          const prepaid = local < reserved
+          const item = prepaid ? regular[local++]! : regular[next++]!
+          if (!prepaid) remaining -= item.bytes
+          complete(item, analyzeDoctorSourceTask(item.task, options.scriptHandoff))
+          if (performance.now() >= deadline) {
+            await setImmediate()
+            deadline = performance.now() + 4
+          }
+        }
+      }
+      const work = Array.from({ length: workers }, (_, lane) => workerLane(lane))
+      if (shareHost) work.push(hostLane())
+      const results = await Promise.allSettled(work)
+      options.scriptHandoff?.clear()
+      const failed = results.find(result => result.status === 'rejected')
+      if (failed) throw failed.reason
+    } else {
+      let deadline = performance.now() + 4
+      for (const item of toParse) {
+        complete(item, analyzeDoctorSourceTask(item.task, options.scriptHandoff))
+        // A mostly fused scan can still have a serial host tail. Let pending
+        // disk completions advance without spinning up another parser lane.
+        if (writer?.active && performance.now() >= deadline) {
+          await setImmediate()
+          deadline = performance.now() + 4
+        }
+      }
+      options.scriptHandoff?.clear()
     }
     workspace.recordParses(pending.length)
 
-    await pMap(pending, async (item) => {
-      const analysis = analyses[item.index]!
-      workspace.setFact(item.key, item.task.file, analysis)
-      await writeVueDoctorCache(
-        sourceCacheNamespace,
-        item.key,
-        JSON.stringify(analysis),
-        options.cacheDirectory
-      )
-    }, { concurrency: 32 })
+    // Cache the unannotated facts before applying generation-specific encoding failures.
+    await writer?.finish()
+    if (factCache) {
+      for (const item of pending) {
+        const file = item.task.file
+        const snapshot = invalidEncodingFiles.has(file) ? undefined : access
+        const result = analyses[item.index]!
+        if (item.write) factCache.restoreFact(item.key, file, result, item.write.bytes, snapshot)
+        else factCache.setFact(item.key, file, result, snapshot)
+      }
+    }
 
     for (const analysis of analyses) {
       if (!invalidEncodingFiles.has(analysis.fileResult.file)) continue
@@ -219,15 +340,20 @@ export async function scanDoctorSource(options: {
       markFailed(analysis.fileResult)
       for (const fact of analysis.sourceFacts) markFailed(fact.analysis.fileResult)
     }
-    const components = analyses.flatMap((analysis) => analysis.components)
-    const globalPlugins = analyses.flatMap((analysis) => analysis.globalPlugins)
-    const fileResults = analyses.map((analysis) => analysis.fileResult)
-    const diagnostics = analyses.flatMap((analysis) => analysis.diagnostics)
-    const sourceFacts = analyses.flatMap((analysis) => analysis.sourceFacts)
+    const components: VueComponentUsage[] = []
+    const globalPlugins: VueGlobalPluginUsage[] = []
+    const fileResults: VueSourceFileResult[] = []
+    const diagnostics: Diagnostic[] = []
+    const sourceFacts: SourceAnalysisFact[] = []
     const preparedDocuments = new Map<string, PreparedSourceDocument>()
     for (const analysis of analyses) {
+      fileResults.push(analysis.fileResult)
+      for (const component of analysis.components) components.push(component)
+      for (const plugin of analysis.globalPlugins) globalPlugins.push(plugin)
+      for (const diagnostic of analysis.diagnostics) diagnostics.push(diagnostic)
+      for (const fact of analysis.sourceFacts) sourceFacts.push(fact)
       if (analysis.preparedDocument) {
-        preparedDocuments.set(analysis.fileResult.file, structuredClone(analysis.preparedDocument))
+        preparedDocuments.set(analysis.fileResult.file, analysis.preparedDocument)
       }
     }
     return {
@@ -243,42 +369,40 @@ export async function scanDoctorSource(options: {
       cacheHits,
       cacheMisses,
       parallel: usedParallel,
-      sourceTexts: new Map(texts),
-      invalidEncodingFiles: new Set(invalidEncodingFiles),
+      sourceTexts: texts,
+      invalidEncodingFiles,
       readFailures,
       preparedDocuments,
       sourceFacts
     }
   } finally {
-    workspace.recordAnalysisTime(performance.now() - startedAt)
-    if (ownsWorkspace) await workspace.close()
+    try {
+      if (writer?.active) await writer.finish()
+    } finally {
+      workspace.recordAnalysisTime(performance.now() - startedAt)
+      if (ownsWorkspace) await workspace.close()
+    }
   }
 }
 
-export function analyzeDoctorSourceTask(task: DoctorSourceTask): DoctorSourceFileAnalysis {
+export function analyzeDoctorSourceTask(task: DoctorSourceTask, handoff?: VueScriptHandoff): DoctorSourceFileAnalysis {
   try {
-    const analyzed = analyzeSourceText(task.file, task.source)
+    const { analyzed, sourceFacts, scriptBindings } = task.file.endsWith('.vue')
+      ? analyzeVueProfiles(
+          task.file, task.source, normalizeProfiles(task.analysisProfiles ?? []),
+          parseVueSource(task.source, task.file, handoff, 'syntax-only')
+        )
+      : { analyzed: analyzeSourceText(task.file, task.source), sourceFacts: [], scriptBindings: undefined }
     const diagnostics = analyzed.parsed
       ? diagnoseVueSource({
           file: task.file,
           parsed: analyzed.parsed,
+          scriptBindingFacts: scriptBindings,
           source: task.source,
           vueVersion: task.vueVersion,
           assumeLatestVueVersion: false
         })
       : []
-    const sourceFacts = (analyzed.parsed ? normalizeProfiles(task.analysisProfiles ?? []) : []).map((profile) => {
-      const enriched = analyzeSourceText(task.file, task.source, profile, analyzed.parsed)
-      return {
-        file: task.file,
-        options: profile,
-        analysis: {
-          fileResult: enriched.fileResult,
-          components: enriched.components,
-          globalPlugins: enriched.globalPlugins
-        }
-      }
-    })
     return {
       fileResult: analyzed.fileResult,
       components: analyzed.components,
@@ -292,11 +416,74 @@ export function analyzeDoctorSourceTask(task: DoctorSourceTask): DoctorSourceFil
   }
 }
 
-async function readSourceCache(
+interface CacheWrite {
+  bytes: number
+}
+
+export function createSourceCacheWriter(directory?: string, mode: 'scan' | 'graph' = 'scan') {
+  const queue: { key: string; result: DoctorSourceFileAnalysis; write: CacheWrite }[] = []
+  let writing: Promise<void> | undefined
+  let failure: { error: unknown } | undefined
+  let next = 0
+  let closed = false
+  const ready = () => queue.length - next >= (closed || mode === 'scan' ? 1 : cacheWriteConcurrency)
+  const fail = (error: unknown) => { failure ??= { error } }
+
+  async function drain() {
+    // Give the lane that just completed a chance to submit its next batch.
+    await setImmediate()
+    // The batching threshold only controls wakeups. Drain the whole backlog
+    // in smaller waves so a partial batch cannot pin the consumed queue.
+    while (!failure && next < queue.length) {
+      const limit = mode === 'graph' && !closed ? graphWriteConcurrency : cacheWriteConcurrency
+      const writes: Promise<void>[] = []
+      let units = 0
+      try {
+        while (next < queue.length && writes.length < limit && units < cacheWriteCodeUnits) {
+          const item = queue[next++]!
+          const value = JSON.stringify(item.result)
+          item.write.bytes = Buffer.byteLength(value)
+          units += value.length
+          writes.push(writeVueDoctorCache(sourceCacheNamespace, item.key, value, directory).catch(fail))
+        }
+        if (next === queue.length) {
+          queue.length = 0
+          next = 0
+        }
+      } catch (error) {
+        fail(error)
+      }
+      await Promise.all(writes)
+    }
+    writing = undefined
+  }
+
+  return {
+    get active() { return !!writing },
+    enqueue(key: string, result: DoctorSourceFileAnalysis) {
+      // A failed discovery may still have outstanding frontier reads.
+      if (closed || failure) return
+      const write: CacheWrite = { bytes: 0 }
+      queue.push({ key, result, write })
+      // Fused workers trickle in one file at a time. Submit full batches
+      // during graph discovery rather than waking the writer for each file.
+      if (!writing && ready()) writing = drain()
+      return write
+    },
+    async finish() {
+      closed = true
+      if (!writing && !failure && ready()) writing = drain()
+      await writing
+      if (failure) throw failure.error
+    }
+  }
+}
+
+export async function readSourceCache(
   key: string,
   file: string,
   cacheDirectory: string | undefined
-): Promise<DoctorSourceFileAnalysis | undefined> {
+): Promise<{ value: DoctorSourceFileAnalysis; bytes: number } | undefined> {
   const cached = await readVueDoctorCache(sourceCacheNamespace, key, cacheDirectory)
   if (!cached) return undefined
   let value: unknown
@@ -305,7 +492,7 @@ async function readSourceCache(
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error
   }
-  if (isSourceFileAnalysis(value, file)) return value
+  if (isSourceFileAnalysis(value, file)) return { value, bytes: cached.byteLength }
   await removeVueDoctorCache(sourceCacheNamespace, key, cacheDirectory)
   return undefined
 }
@@ -544,12 +731,8 @@ function normalizeProfiles(
     unique.set(JSON.stringify(normalized), normalized)
   }
   return [...unique.values()].sort((left, right) => (
-    serializeProfiles([left]) < serializeProfiles([right]) ? -1 : 1
+    JSON.stringify(left) < JSON.stringify(right) ? -1 : 1
   ))
-}
-
-function serializeProfiles(profiles: readonly AnalyzeSourceTextOptions[] | undefined): string {
-  return JSON.stringify(normalizeProfiles(profiles ?? []))
 }
 
 function versionForFile(
@@ -564,16 +747,3 @@ function versionForFile(
     : options.vueVersion
 }
 
-function parallelThreshold(): number {
-  const configured = Number(process.env.VUE_DOCTOR_PARALLEL_THRESHOLD)
-  return Number.isInteger(configured) && configured >= 1
-    ? configured
-    : defaultParallelThreshold
-}
-
-function parallelMinBytes(): number {
-  const configured = Number(process.env.VUE_DOCTOR_PARALLEL_MIN_BYTES)
-  return Number.isInteger(configured) && configured >= 1
-    ? configured
-    : defaultParallelMinBytes
-}

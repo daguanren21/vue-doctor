@@ -49,10 +49,33 @@ export function selectRulePackSourceExtensions(
   return [...extensions]
 }
 
+export interface RuleExecutionResult extends DoctorRulePackResult {
+  checks: DoctorRuleCheck[]
+  reports: DoctorRulePackReport[]
+}
+
+/** Consume the owned analysis arrays in execution order. Only extension reports are public. */
+export function mergeRuleResults(
+  analysis: RuleExecutionResult,
+  builtin?: RuleExecutionResult,
+  external?: RuleExecutionResult
+) {
+  const { diagnostics, skippedChecks, checks } = analysis
+  let incomplete = false
+  for (const result of [builtin, external]) {
+    if (!result) continue
+    for (const diagnostic of result.diagnostics) diagnostics.push(diagnostic)
+    for (const skip of result.skippedChecks) skippedChecks.push(skip)
+    for (const check of result.checks) checks.push(check)
+    incomplete ||= result.reports.some(report => report.coverageStatus !== 'complete')
+  }
+  return { diagnostics, skippedChecks, checks, incomplete, externalReports: external?.reports }
+}
+
 export async function runRulePacks(
   packs: readonly DoctorRulePack[],
   context: DoctorRulePackContext
-): Promise<DoctorRulePackResult & { reports: DoctorRulePackReport[] }> {
+): Promise<RuleExecutionResult> {
   const diagnostics: DoctorRulePackResult['diagnostics'] = []
   const skippedChecks: DoctorRulePackResult['skippedChecks'] = []
   const reports: DoctorRulePackReport[] = []
@@ -84,6 +107,7 @@ export async function runRulePacks(
     for (const rule of pack.rules) {
       if (selection(rule).status !== 'runnable') effectiveRules[rule.code] = 'off'
     }
+    // The sole snapshot boundary: selection reads the original, each executor owns its copy.
     const result = await pack.run(structuredClone({ ...context, rules: effectiveRules }))
     for (const diagnostic of result.diagnostics) {
       if (!declared.has(diagnostic.code)) throw new Error(`Rule pack ${pack.name} returned undeclared rule ${diagnostic.code}.`)
@@ -148,7 +172,10 @@ export async function runRulePacks(
       checks
     })
   }
-  return { diagnostics, skippedChecks, reports }
+  const checks = reports.flatMap(report => (report.checks ?? []).map(check => ({
+    ...check, rulePack: check.rulePack ?? report.name
+  })))
+  return { diagnostics, skippedChecks, checks, reports }
 }
 
 function selectRule(

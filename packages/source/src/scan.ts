@@ -1,26 +1,24 @@
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import { collectScriptBindingFacts, resolveLexicalBinding, type LexicalBindingFact } from './bindings.js'
+import { getTypeScriptParser } from './typescript-parser.js'
+import { parseNativeScript } from './native-script.js'
+import { collectScriptBindingFacts, resolveLexicalBinding, type LexicalBindingFact, type ScriptBindingFacts } from './bindings.js'
 import { discoverSourceFiles } from './files.js'
 import { collectDirectImportOrigins } from './origins.js'
-import { collectGlobalPlugins } from './plugins.js'
+import { collectGlobalPlugins, pluginsFromModule } from './plugins.js'
 import { parseVueSource } from './sfc.js'
 import { resolveStaticValue } from './static-value.js'
-import { collectOptionsConstants, collectSetupBindings, resolveStaticKnowledge, walkReferences } from './static-knowledge.js'
-import { getTypeScriptParser } from './typescript-parser.js'
+import { collectOptionsConstants, collectSetupBindings, resolveStaticKnowledge, skippedRuntimeKeys, walkReferences } from './static-knowledge.js'
 import type {
   AnalyzedSourceFile,
   AnalyzeSourceTextOptions,
+  SourceAnalysisFact,
+  SourceModuleContext,
   StaticKnowledge,
   ScanVueSourceUsageOptions,
   SourceLocation,
   VueComponentOrigin,
   VueComponentUsage,
-  VueDirectiveUsage,
-  VueEventUsage,
-  VueModelUsage,
-  VuePropUsage,
-  VuePropSpreadUsage,
   VueSlotUsage,
   VueSourceUsageReport,
   VueGlobalPluginUsage,
@@ -45,6 +43,7 @@ type TemplateNode = {
 
 type TemplateAttribute = {
   directive?: boolean
+  expressionOffset?: number
   key: {
     name?: string | { name?: string }
     argument?: { name?: string | null; rawName?: string | null } | null
@@ -173,31 +172,11 @@ export function analyzeSourceText(
   parsedVueSource?: ReturnType<typeof parseVueSource>
 ): AnalyzedSourceFile {
   if (file.endsWith('.vue')) {
-    const scanned = scanVueFile(file, source, options, parsedVueSource)
-    return {
-      fileResult: { file, blocks: scanned.blocks },
-      components: scanned.components,
-      globalPlugins: scanned.globalPlugins,
-      parsed: scanned.parsed,
-      preparedDocument: {
-        file,
-        language: 'vue',
-        blocks: structuredClone(scanned.parsed.document.blocks),
-        errors: structuredClone(scanned.parsed.document.errors),
-        ...(scanned.parsed.document.structuralFailures ? { structuralFailures: structuredClone(scanned.parsed.document.structuralFailures) } : {})
-      }
-    }
+    return analyzeVueProfiles(file, source, [], parsedVueSource, options).analyzed
   }
 
   try {
-    const program = parseScript(source, file)
-    const fileResult = { file, blocks: [{ kind: 'script' as const, status: 'available' as const }] }
-    return {
-      fileResult,
-      components: [],
-      globalPlugins: collectGlobalPlugins(file, program),
-      preparedDocument: scriptPreparedDocument(file, source, [])
-    }
+    return scriptAnalysis(file, source, collectGlobalPlugins(file, parseScript(source, file)))
   } catch (error) {
     const errors = [sourceDocumentError(error)]
     return {
@@ -212,28 +191,57 @@ export function analyzeSourceText(
   }
 }
 
-function scanVueFile(
+/** A successfully parsed standalone module already has all visitor facts
+ * needed for source analysis. The caller owns the matching source snapshot. */
+export function analyzeParsedModule(context: SourceModuleContext, source: string): AnalyzedSourceFile {
+  return scriptAnalysis(context.file, source, pluginsFromModule(context))
+}
+
+function scriptAnalysis(file: string, source: string, globalPlugins: VueGlobalPluginUsage[]): AnalyzedSourceFile {
+  return {
+    fileResult: { file, blocks: [{ kind: 'script', status: 'available' }] },
+    components: [],
+    globalPlugins,
+    preparedDocument: scriptPreparedDocument(file, source, [])
+  }
+}
+
+/** Derive additional rule-pack views without repeating SFC or script analysis. */
+export function analyzeVueProfiles(
   file: string,
   source: string,
-  options: AnalyzeSourceTextOptions,
-  parsedVueSource?: ReturnType<typeof parseVueSource>
-) {
-  const parsed = parsedVueSource ?? parseVueSource(source, file)
+  profiles: readonly AnalyzeSourceTextOptions[],
+  parsed = parseVueSource(source, file),
+  options: AnalyzeSourceTextOptions = {}
+): { analyzed: AnalyzedSourceFile; sourceFacts: SourceAnalysisFact[]; scriptBindings: ScriptBindingFacts[] } {
   const templateSource = parsed.templateSource ?? source
   const scriptPrograms = parsed.scriptPrograms as ScriptProgramNode[]
   const templateBody = (parsed.templateAst as { templateBody?: TemplateNode } | undefined)?.templateBody
+  const scriptBindings = templateBody ? scriptPrograms.map((program) => collectScriptBindingFacts(program)) : []
   const globalPlugins = deduplicatePlugins(
-    scriptPrograms.flatMap((program) => collectGlobalPlugins(file, program))
+    scriptPrograms.flatMap((program, index) => collectGlobalPlugins(file, program, undefined, scriptBindings[index]))
   )
-  if (!templateBody) {
-    return { components: [], globalPlugins, blocks: parsed.blocks, parsed }
+  const analyzed: AnalyzedSourceFile = {
+    fileResult: { file, blocks: parsed.blocks },
+    components: [],
+    globalPlugins,
+    parsed,
+    preparedDocument: { file, language: 'vue', ...structuredClone(parsed.document) }
   }
+  const sourceFacts = profiles.map(profile => ({
+    file,
+    options: profile,
+    analysis: {
+      fileResult: { file, blocks: structuredClone(parsed.blocks) },
+      components: [] as VueComponentUsage[],
+      globalPlugins: globalPlugins.length ? structuredClone(globalPlugins) : []
+    }
+  }))
+  if (!templateBody) return { analyzed, sourceFacts, scriptBindings }
 
-  const components: VueComponentUsage[] = []
   const setupIndex = parsed.blocks.find((block) => block.kind === 'script')?.status === 'available' ? 1 : 0
   const setupProgram = parsed.blocks.find((block) => block.kind === 'script-setup')?.status === 'available'
     ? scriptPrograms[setupIndex] : undefined
-  const scriptBindings = scriptPrograms.map((program) => collectScriptBindingFacts(program))
   const origins = new Map(scriptPrograms.flatMap((program, index) => [
     ...collectDirectImportOrigins(program, { scriptSetup: Boolean(setupProgram), bindings: scriptBindings[index]! })
   ]))
@@ -247,42 +255,78 @@ function scanVueFile(
       }
     }
   }
-  const setupConstants = setupProgram ? collectSetupBindings(setupProgram, templateBody) : undefined
-  const handlers = new Map(scriptPrograms.flatMap((program) => [
-    ...collectHandlerDeclarations(program, templateBody, program === setupProgram ? setupConstants : undefined)
-  ]))
-  const constants = options.resolveConstants
-    ? setupProgram
-      ? setupConstants
-      : collectOptionsConstants(setupIndex === 1 ? scriptPrograms[0] : undefined, templateBody)
-    : undefined
-  visitTemplateNode(templateBody, (node, parent, shadowed) => {
-    if (!isComponentNode(node) && !(options.includeNativeElements && node.type === 'VElement' && node.name !== 'template')) {
-      return
+  // Handler signatures and static evidence are mutable within each view.
+  const createView = (profile: AnalyzeSourceTextOptions, components: VueComponentUsage[]) => {
+    const constants = profile.resolveConstants
+      ? setupProgram
+        ? collectSetupBindings(setupProgram, templateBody)
+        : collectOptionsConstants(setupIndex === 1 ? scriptPrograms[0] : undefined, templateBody)
+      : undefined
+    let handlers: Map<string, HandlerDeclaration> | undefined
+    const resolveHandler = (name: string) => {
+      if (!handlers) {
+        handlers = new Map()
+        for (const program of scriptPrograms) {
+          const setupConstants = program === setupProgram ? constants ?? collectSetupBindings(program, templateBody) : undefined
+          for (const [key, handler] of collectHandlerDeclarations(program, templateBody, setupConstants)) {
+            handlers.set(key, handler)
+          }
+        }
+      }
+      const handler = handlers.get(name)
+      if (!handler) return undefined
+      return handler.signature ??= createHandlerSignature('reference', handler.node.params ?? [], handler.node)
     }
-
+    // Repeated tags may share an origin within a view, but never across views.
+    let copies: Map<VueComponentOrigin, VueComponentOrigin> | undefined
+    const copyOrigin = (origin: VueComponentOrigin) => {
+      copies ??= new Map()
+      let copy = copies.get(origin)
+      if (!copy) {
+        copy = structuredClone(origin)
+        copies.set(origin, copy)
+      }
+      return copy
+    }
+    return { profile, components, constants, resolveHandler, copyOrigin }
+  }
+  const primary = createView(options, analyzed.components)
+  const views = [primary]
+  for (const fact of sourceFacts) views.push(createView(fact.options, fact.analysis.components))
+  const includeNative = views.some(view => view.profile.includeNativeElements)
+  visitTemplateNode(templateBody, (node, parent, shadowed) => {
+    const component = isComponentNode(node)
+    if (!component && !(includeNative && node.type === 'VElement' && node.name !== 'template')) return
     const tag = node.rawName ?? node.name ?? ''
     const componentName = normalizeComponentName(tag)
     const attributes = node.startTag?.attributes ?? []
     const origin = resolveTemplateComponentOrigin(tag, origins, setupBindings, shadowed)
-    components.push({
-      file,
-      tag,
-      componentName,
-      loc: toLoc(node),
-      ...(parent ? { parent: toLoc(parent) } : {}),
-      ...(options.includeNativeElements && tag === 'button' ? { childContent: classifyButtonContent(node) } : {}),
-      props: attributes.flatMap((attribute) => toProp(attribute, templateSource, constants, shadowed)),
-      propSpreads: attributes.flatMap((attribute) => toPropSpread(attribute, templateSource)),
-      events: attributes.flatMap((attribute) => toEvent(attribute, templateSource, handlers, shadowed)),
-      models: attributes.flatMap((attribute) => toModel(attribute, templateSource)),
-      slots: toSlots(node, templateSource),
-      directives: attributes.flatMap((attribute) => toDirective(attribute, templateSource, constants, shadowed)),
-      ...(origin ? { origin } : {})
-    })
+    for (const view of views) {
+      const { profile, components, constants, resolveHandler } = view
+      if (!component && !profile.includeNativeElements) continue
+      const usage: VueComponentUsage = {
+        file,
+        tag,
+        componentName,
+        loc: toLoc(node),
+        ...(parent ? { parent: toLoc(parent) } : {}),
+        ...(profile.includeNativeElements && tag === 'button' ? { childContent: classifyButtonContent(node) } : {}),
+        props: [],
+        propSpreads: [],
+        events: [],
+        models: [],
+        slots: toSlots(node, templateSource),
+        directives: [],
+        ...(origin ? { origin: view === primary ? origin : view.copyOrigin(origin) } : {})
+      }
+      for (const attribute of attributes) {
+        collectAttribute(usage, attribute, templateSource, resolveHandler, constants, shadowed)
+      }
+      components.push(usage)
+    }
   })
 
-  return { components, globalPlugins, blocks: parsed.blocks, parsed }
+  return { analyzed, sourceFacts, scriptBindings }
 }
 
 function resolveTemplateComponentOrigin(
@@ -410,11 +454,12 @@ function classifyButtonContent(button: TemplateNode): NonNullable<VueComponentUs
 }
 
 function parseScript(source: string, file: string): ScriptProgramNode {
-  return getTypeScriptParser().parse(source, {
+  return (parseNativeScript(file, source, undefined) ?? getTypeScriptParser().parse(source, {
+    lib: [],
     sourceType: 'module',
     ecmaVersion: 'latest',
     filePath: file
-  }) as ScriptProgramNode
+  })) as ScriptProgramNode
 }
 
 function getErrorMessage(error: unknown) {
@@ -427,12 +472,16 @@ function visitTemplateNode(
   parent?: TemplateNode,
   inherited: ReadonlySet<string> = new Set()
 ) {
-  const shadowed = node.variables?.length ? new Set([...inherited, ...node.variables.flatMap((variable) => variable.id?.name ? [variable.id.name] : [])]) : inherited
-  visit(node, parent, shadowed)
-
-  for (const child of node.children ?? []) {
-    visitTemplateNode(child, visit, isComponentNode(node) ? node : parent, shadowed)
+  let shadowed = inherited
+  if (node.variables?.length) {
+    const names = new Set(inherited)
+    for (const variable of node.variables) if (variable.id?.name) names.add(variable.id.name)
+    shadowed = names
   }
+  visit(node, parent, shadowed)
+  if (!node.children?.length) return
+  const owner = isComponentNode(node) ? node : parent
+  for (const child of node.children) visitTemplateNode(child, visit, owner, shadowed)
 }
 
 function isComponentNode(node: TemplateNode) {
@@ -440,99 +489,62 @@ function isComponentNode(node: TemplateNode) {
   return node.type === 'VElement' && tag !== 'template' && (isPascalCase(tag) || tag.includes('-') || tag.includes('.'))
 }
 
-function toProp(attribute: TemplateAttribute, source: string, constants?: ReadonlyMap<string, StaticKnowledge>, shadowed?: ReadonlySet<string>): VuePropUsage[] {
-  if (!attribute.directive) {
-    const name = getStaticAttributeName(attribute)
-    if (!name) {
-      return []
-    }
-
-    if (!attribute.value) {
-      return [{
-        name,
-        kind: 'boolean',
-        loc: toLoc(attribute.key)
-      }]
-    }
-
-    return [{
-      name,
-      kind: 'static',
-      value: attribute.value.value,
-      loc: toLoc(attribute.key)
-    }]
-  }
-
-  if (getDirectiveName(attribute) !== 'bind') {
-    return []
-  }
-
-  const argument = getArgumentName(attribute)
-  if (!argument) {
-    return []
-  }
-
-  const staticEvidence = constants ? resolveStaticKnowledge(attribute.value?.expression, constants, shadowed) : undefined
-  const staticValue = staticEvidence ? (staticEvidence.complete ? staticEvidence.value : undefined) : resolveStaticValue(attribute.value?.expression)
-  return [{
-    name: argument,
-    kind: 'dynamic',
-    expression: getExpression(attribute, source),
-    ...(staticValue !== undefined ? { staticValue } : {}),
-    ...(staticEvidence ? { staticEvidence } : {}),
-    loc: toLoc(attribute.key)
-  }]
-}
-
-function toPropSpread(attribute: TemplateAttribute, source: string): VuePropSpreadUsage[] {
-  if (!attribute.directive || getDirectiveName(attribute) !== 'bind') {
-    return []
-  }
-  if (getArgumentName(attribute)) {
-    return []
-  }
-
-  return [{
-    expression: getExpression(attribute, source),
-    loc: toLoc(attribute.key)
-  }]
-}
-
-function toEvent(
+function collectAttribute(
+  usage: VueComponentUsage,
   attribute: TemplateAttribute,
   source: string,
-  handlers: Map<string, VueEventHandlerSignature>,
+  resolveHandler: (name: string) => VueEventHandlerSignature | undefined,
+  constants: ReadonlyMap<string, StaticKnowledge> | undefined,
   shadowed: ReadonlySet<string>
-): VueEventUsage[] {
-  if (attribute.directive && getDirectiveName(attribute) === 'on') {
-    const argument = getArgumentName(attribute)
+): void {
+  if (!attribute.directive) {
+    const name = getStaticAttributeName(attribute)
+    if (name) usage.props.push(attribute.value
+      ? { name, kind: 'static', value: attribute.value.value, loc: toLoc(attribute.key) }
+      : { name, kind: 'boolean', loc: toLoc(attribute.key) })
+    return
+  }
+
+  const name = getDirectiveName(attribute)
+  if (!name || name === 'slot') return
+  const argument = getArgumentName(attribute)
+  const expression = getExpression(attribute, source)
+  const loc = toLoc(attribute.key)
+  if (name === 'bind') {
     if (!argument) {
-      return []
+      usage.propSpreads.push({ expression, loc })
+      return
     }
-
-    return [{
+    const value = attribute.value?.expression
+    const staticEvidence = constants ? resolveStaticKnowledge(value, constants, shadowed) : undefined
+    const staticValue = staticEvidence ? (staticEvidence.complete ? staticEvidence.value : undefined) : resolveStaticValue(value)
+    usage.props.push({
       name: argument,
-      modifiers: attribute.key.modifiers?.map((modifier) => modifier.name) ?? [],
-      expression: getExpression(attribute, source),
-      handler: getEventHandlerSignature(attribute, handlers, shadowed),
-      loc: toLoc(attribute.key)
-    }]
+      kind: 'dynamic',
+      expression,
+      ...(staticValue !== undefined ? { staticValue } : {}),
+      ...(staticEvidence ? { staticEvidence } : {}),
+      loc
+    })
+    return
   }
 
-  return []
-}
-
-function toModel(attribute: TemplateAttribute, source: string): VueModelUsage[] {
-  if (!attribute.directive || getDirectiveName(attribute) !== 'model') {
-    return []
+  const modifiers = attribute.key.modifiers?.map(modifier => modifier.name) ?? []
+  if (name === 'on') {
+    if (argument) usage.events.push({
+      name: argument, modifiers, expression,
+      handler: getEventHandlerSignature(attribute, resolveHandler, shadowed),
+      loc
+    })
+  } else if (name === 'model') {
+    usage.models.push({ argument, expression, modifiers, loc })
+  } else {
+    usage.directives.push({
+      name, argument, modifiers, expression,
+      ...(constants ? { staticEvidence: resolveStaticKnowledge(attribute.value?.expression, constants, shadowed) } : {}),
+      loc
+    })
   }
-
-  return [{
-    argument: getArgumentName(attribute),
-    expression: getExpression(attribute, source),
-    modifiers: attribute.key.modifiers?.map((modifier) => modifier.name) ?? [],
-    loc: toLoc(attribute.key)
-  }]
 }
 
 function toSlots(node: TemplateNode, source: string): VueSlotUsage[] {
@@ -570,24 +582,6 @@ function toSlot(attribute: TemplateAttribute, source: string): VueSlotUsage[] {
   }]
 }
 
-function toDirective(attribute: TemplateAttribute, source: string, constants?: ReadonlyMap<string, StaticKnowledge>, shadowed?: ReadonlySet<string>): VueDirectiveUsage[] {
-  if (!attribute.directive) {
-    return []
-  }
-  const name = getDirectiveName(attribute)
-  if (!name || ['bind', 'on', 'model', 'slot'].includes(name)) {
-    return []
-  }
-  return [{
-    name,
-    argument: getArgumentName(attribute),
-    modifiers: attribute.key.modifiers?.map((modifier) => modifier.name) ?? [],
-    expression: getExpression(attribute, source),
-    ...(constants ? { staticEvidence: resolveStaticKnowledge(attribute.value?.expression, constants, shadowed) } : {}),
-    loc: toLoc(attribute.key)
-  }]
-}
-
 function getStaticAttributeName(attribute: TemplateAttribute) {
   if (typeof attribute.key.name === 'string') {
     return attribute.key.name
@@ -616,7 +610,8 @@ function getExpression(attribute: TemplateAttribute, source: string) {
   }
 
   if (expression.range) {
-    return source.slice(expression.range[0], expression.range[1])
+    const offset = attribute.expressionOffset ?? 0
+    return source.slice(expression.range[0] + offset, expression.range[1] + offset)
   }
 
   return expression.raw ?? expression.name
@@ -624,7 +619,7 @@ function getExpression(attribute: TemplateAttribute, source: string) {
 
 function getEventHandlerSignature(
   attribute: TemplateAttribute,
-  handlers: Map<string, VueEventHandlerSignature>,
+  resolveHandler: (name: string) => VueEventHandlerSignature | undefined,
   shadowed: ReadonlySet<string>
 ): VueEventHandlerSignature | undefined {
   let expression = attribute.value?.expression
@@ -653,21 +648,26 @@ function getEventHandlerSignature(
     return createHandlerSignature('inline', expression.params ?? [], expression)
   }
   if (expression.type === 'Identifier' && expression.name) {
-    return shadowed.has(expression.name) ? undefined : handlers.get(expression.name)
+    return shadowed.has(expression.name) ? undefined : resolveHandler(expression.name)
   }
   return undefined
+}
+
+type HandlerDeclaration = {
+  node: { params?: ScriptParameterNode[] }
+  signature?: VueEventHandlerSignature
 }
 
 function collectHandlerDeclarations(
   program: ScriptProgramNode,
   template: TemplateNode,
   constants?: ReadonlyMap<string, StaticKnowledge>
-): Map<string, VueEventHandlerSignature> {
-  const handlers = new Map<string, VueEventHandlerSignature>()
+): Map<string, HandlerDeclaration> {
+  const handlers = new Map<string, HandlerDeclaration>()
 
   for (const statement of program.body ?? []) {
     if (statement.type === 'FunctionDeclaration' && statement.id?.name && constants?.has(statement.id.name)) {
-      handlers.set(statement.id.name, createHandlerSignature('reference', statement.params ?? [], statement))
+      handlers.set(statement.id.name, { node: statement })
     }
 
     if (constants && statement.type === 'VariableDeclaration') {
@@ -677,7 +677,7 @@ function collectHandlerDeclarations(
         }
 
         if (declaration.init.type === 'ArrowFunctionExpression' || declaration.init.type === 'FunctionExpression') {
-          handlers.set(declaration.id.name, createHandlerSignature('reference', declaration.init.params ?? [], declaration.init))
+          handlers.set(declaration.id.name, { node: declaration.init })
         }
       }
     }
@@ -687,6 +687,7 @@ function collectHandlerDeclarations(
     }
   }
 
+  if (!handlers.size) return handlers
   const invalidate = (node: HandlerAstNode): void => {
     if (['AssignmentExpression', 'UpdateExpression', 'ForOfStatement', 'ForInStatement'].includes(node.type ?? '')
       || (node.type === 'UnaryExpression' && node.operator === 'delete')) {
@@ -699,14 +700,14 @@ function collectHandlerDeclarations(
     if (node.type === 'CallExpression' && (node.callee as HandlerAstNode | undefined)?.name === 'eval') handlers.clear()
   }
   visitHandlerNodes(program, invalidate)
-  visitHandlerNodes(template, invalidate)
+  if (handlers.size) visitHandlerNodes(template, invalidate)
 
   return handlers
 }
 
 function collectOptionsApiMethods(
   declaration: ScriptObjectNode,
-  handlers: Map<string, VueEventHandlerSignature>
+  handlers: Map<string, HandlerDeclaration>
 ) {
   if (declaration.type !== 'ObjectExpression' || declaration.properties?.some((property) => property.type !== 'Property' || property.computed)) {
     return
@@ -714,12 +715,13 @@ function collectOptionsApiMethods(
 
   const options = new Map((declaration.properties ?? []).map((property) => [getPropertyName(property), property]))
   if (options.has('mixins') || options.has('extends')) return
-  const exposed = collectOptionsExposedNames(options)
-  if (!exposed) return
   const methods = options.get('methods')
-  if (methods?.value?.type !== 'ObjectExpression' || methods.value.properties?.some((property) => property.type !== 'Property' || property.computed || property.kind !== 'init')) {
+  if (methods?.value?.type !== 'ObjectExpression' || !methods.value.properties?.length
+    || methods.value.properties.some((property) => property.type !== 'Property' || property.computed || property.kind !== 'init')) {
     return
   }
+  const exposed = collectOptionsExposedNames(options)
+  if (!exposed) return
   const methodValues = new Map((methods.value.properties ?? []).map((property) => [getPropertyName(property), property.value]))
   let instanceEscapes = false
   visitHandlerNodes(declaration, (node, parent) => {
@@ -745,7 +747,7 @@ function collectOptionsApiMethods(
 
     handlers.delete(name)
     if (method.value.type === 'FunctionExpression' || method.value.type === 'ArrowFunctionExpression') {
-      handlers.set(name, createHandlerSignature('reference', method.value.params ?? [], method.value))
+      handlers.set(name, { node: method.value })
     }
   }
 }
@@ -832,16 +834,21 @@ function getHandlerPayloadUsage(value: unknown, params: ScriptParameterNode[]): 
   const node = value as HandlerAstNode
   const body = node.type === 'VOnExpression' ? node : node.body
   if (!body) return 'unknown'
-  const facts = collectScriptBindingFacts({ type: 'Program', body: [value] })
-  const parameters = new Set(bindings.map((binding) => resolveLexicalBinding(facts, binding)).filter(Boolean))
-  const parameterNames = new Set(bindings.map((binding) => binding?.name))
+  let facts: ScriptBindingFacts | undefined
   let unknown = false
   walkReferences(body, (name, reference) => {
-    if (name === 'arguments' || name === 'eval' || name === 'Function') unknown = true
+    if (unknown) return
+    if (name === 'arguments' || name === 'eval' || name === 'Function') {
+      unknown = true
+      return
+    }
+    const parameter = bindings.find((binding) => binding?.name === name)
+    if (!parameter && name !== '$event') return
+    facts ??= collectScriptBindingFacts({ type: 'Program', body: [value] })
     const binding = resolveLexicalBinding(facts, reference)
-    if (name === '$event' && !binding) unknown = true
-    if (parameterNames.has(name) && (!binding || parameters.has(binding))) unknown = true
+    if (!binding || (parameter && binding === resolveLexicalBinding(facts, parameter))) unknown = true
   })
+  if (unknown) return 'unknown'
   visitHandlerNodes(body, (child) => {
     if (child.type === 'SpreadElement' || (child.type === 'MemberExpression' && child.computed)) unknown = true
   })
@@ -860,9 +867,10 @@ function visitHandlerNodes(
   }
   const node = value as HandlerAstNode
   if (typeof node.type === 'string') visit(node, parent)
-  for (const [key, child] of Object.entries(node)) {
-    if (['parent', 'tokens', 'comments', 'references', 'variables', 'loc', 'range', 'typeAnnotation', 'typeParameters', 'typeArguments', 'returnType'].includes(key)) continue
-    visitHandlerNodes(child, visit, node)
+  for (const key in node) {
+    if (skippedRuntimeKeys[key] === true || !Object.hasOwn(node, key)) continue
+    const child = node[key]
+    if (child && typeof child === 'object') visitHandlerNodes(child, visit, node)
   }
 }
 

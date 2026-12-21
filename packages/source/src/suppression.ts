@@ -1,4 +1,4 @@
-import { parse as parseSfcDescriptor } from '@vue/compiler-sfc'
+import { parseAnalysisDescriptor } from './sfc.js'
 import { parseForESLint } from 'vue-eslint-parser'
 import { extname } from 'node:path'
 import { vueParsers } from './sfc.js'
@@ -124,6 +124,7 @@ function extractStandaloneStyleSuppressions(file: string, source: string, extens
 function extractScriptSuppressions(file: string, source: string): SourceSuppressionScan {
   try {
     const ast = getTypeScriptParser().parse(source, {
+      lib: [],
       sourceType: 'module',
       ecmaVersion: 'latest',
       filePath: file,
@@ -137,7 +138,7 @@ function extractScriptSuppressions(file: string, source: string): SourceSuppress
 
 function extractVueSuppressions(file: string, source: string): SourceSuppressionScan {
   try {
-    const parsedSfc = parseSfcDescriptor(source, { filename: file, ignoreEmpty: false, sourceMap: false })
+    const parsedSfc = parseAnalysisDescriptor(source, file)
     if (parsedSfc.errors.length > 0) {
       return failedScan(file, source, parseFailureMessage(parsedSfc.errors[0]))
     }

@@ -2,8 +2,10 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import { scanDoctorSource } from './source-analysis.js'
-import { DoctorSourceWorkspace } from './source-workspace.js'
+import { analyzeSourceText } from '@daguanren21/vue-doctor-source'
+import { buildProjectContext } from './context.js'
+import { DoctorSourceWorkspace, generationSnapshot, type TargetReads } from './source-workspace.js'
+import { analyzeDoctorSourceTask, scanDoctorSource } from './source-analysis.js'
 
 const directories: string[] = []
 afterEach(async () => {
@@ -159,6 +161,61 @@ describe('Doctor source analysis', () => {
     }, cacheDirectory, parallel: false })
     expect(upgraded.diagnostics.filter(item => item.code === 'vue-api-version-unsupported')).toEqual([])
     expect(upgraded).toMatchObject({ cacheHits: 1, cacheMisses: 1 })
+  })
+
+  test('reuses successful graph modules without dropping plugins, documents or parser errors', async () => {
+    const root = await createTemporaryDirectory('vue-doctor-module-handoff-')
+    const cacheDirectory = await createTemporaryDirectory('vue-doctor-handoff-cache-')
+    const files = ['main.ts', 'other.js', 'broken.ts', 'App.vue'].map(name => join(root, name))
+    const targetFiles = { root, files, issues: [] }
+    const workspace = new DoctorSourceWorkspace()
+    const reads: TargetReads = new Map()
+    try {
+      await writeFile(join(root, 'package.json'), JSON.stringify({ dependencies: { vue: '3.5.39' } }))
+      await writeFile(files[0]!, `import {createApp} from 'vue';import Ui from 'ui';import App from './App.vue'
+import './other.js';import './broken.ts';createApp(App).use(Ui).mount('#app')`)
+      await writeFile(files[1]!, 'export const label = "hello"')
+      await writeFile(files[2]!, 'const missing: = 1')
+      await writeFile(files[3]!, '<template><div /></template>')
+      await buildProjectContext({ root, targetFiles, workspace, targetReads: reads })
+      expect((await reads.get(files[0]!))?.scriptContext?.applications[0]?.plugins[0]?.localName).toBe('Ui')
+      expect((await reads.get(files[2]!))?.scriptContext).toBeUndefined()
+      const scan = await scanDoctorSource({ targetFiles, workspace, cacheDirectory }, generationSnapshot, reads)
+      const fresh = await scanDoctorSource({ targetFiles, parallel: false })
+      expect(scan.source).toEqual(fresh.source)
+      expect(scan.preparedDocuments).toEqual(fresh.preparedDocuments)
+      expect(scan.preparedDocuments.get(files[2]!)?.errors[0]?.line).toBe(1)
+      const warm = await scanDoctorSource({ targetFiles, cacheDirectory })
+      expect(warm.cacheHits).toBe(files.length)
+      expect(warm.source).toEqual(fresh.source)
+    } finally {
+      await workspace.close()
+    }
+  })
+
+  test('keeps simultaneous native and constant views equivalent to isolated scans', () => {
+    const file = '/fixture/App.vue'
+    const source = `<script setup>
+import Field from 'ui'
+const label = 'Name'
+function change(value) { return value }
+</script><template>
+<Field :label="label" @change="change" />
+<button :title="label">Save</button>
+<div v-for="label in labels"><Field :label="label" /></div>
+</template>`
+    const native = { includeNativeElements: true }
+    const constants = { resolveConstants: true }
+    const result = analyzeDoctorSourceTask({ file, source, analysisProfiles: [native, constants, { ...native, ...constants }, native] })
+    expect(result.sourceFacts).toHaveLength(3)
+    for (const { options, analysis } of result.sourceFacts) {
+      const { fileResult, components, globalPlugins } = analyzeSourceText(file, source, options)
+      expect(analysis).toEqual({ fileResult, components, globalPlugins })
+      expect(analysis.components[0]!.origin).toBeDefined()
+      expect(analysis.components[0]!.origin).not.toBe(result.components[0]!.origin)
+      expect(analysis.components[0]!.events[0]!.handler).not.toBe(result.components[0]!.events[0]!.handler)
+    }
+    expect(result.components.map(item => item.tag)).toEqual(['Field', 'Field'])
   })
 
   test('reuses complete component, plugin, profile, document and diagnostic facts from JSON cache', async () => {

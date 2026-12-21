@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { describe, expect, test } from 'vitest'
 import { discoverTargetFiles } from '@daguanren21/vue-doctor-source'
 import { buildProjectContext, contextualizeSourceUsage } from './context.js'
+import { DoctorSourceWorkspace } from './source-workspace.js'
 
 async function writeJson(path: string, value: unknown) {
   await writeFile(path, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
@@ -16,6 +17,63 @@ async function installPackage(root: string, name: string, version: string) {
 }
 
 describe('project context', () => {
+  test('keeps shared and cyclic modules reachable across a wide import frontier', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'vue-doctor-wide-entry-'))
+    try {
+      const src = join(root, 'src')
+      await mkdir(src)
+      await writeJson(join(root, 'package.json'), { dependencies: { vue: '3.5.4' } })
+      const pages = Array.from({ length: 70 }, (_, index) => `page${index}.ts`)
+      const shared = join(src, 'shared.ts')
+      await writeFile(join(src, 'main.ts'), `import { createApp } from 'vue'
+import App from './App.vue'
+createApp(App).mount('#app')`)
+      await writeFile(join(src, 'App.vue'), `<script setup>${pages.map(page => `import './${page}'`).join('\n')}</script>`)
+      await writeFile(shared, `import './page0.ts'`)
+      await Promise.all(pages.map(page => writeFile(join(src, page), `import './shared'`)))
+      const context = await buildProjectContext({ root, targetFiles: await discoverTargetFiles({ root }) })
+      const files = [join(src, 'App.vue'), join(src, 'main.ts'), shared, ...pages.map(page => join(src, page))].sort()
+      expect(context.projectContext.issues).toEqual([])
+      expect(context.projectContext.applications[0]?.reachableFiles).toEqual(files)
+      expect(context.applicationIds[shared]).toBe(context.projectContext.applications[0]?.id)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('rechecks entry contents, symlink targets and nested package boundaries between builds', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'vue-doctor-entry-reuse-'))
+    const workspace = new DoctorSourceWorkspace()
+    try {
+      const src = join(root, 'src')
+      const entry = join(src, 'main.ts')
+      const app = join(src, 'App.vue')
+      const page = join(src, 'nested', 'Page.vue')
+      const link = join(src, 'view.vue')
+      await mkdir(join(src, 'nested'), { recursive: true })
+      await writeJson(join(root, 'package.json'), { dependencies: { vue: '3.5.4' } })
+      await writeFile(app, '<template><div /></template>')
+      await writeFile(page, '<template><div /></template>')
+      await symlink(page, link)
+      const source = `import { createApp } from 'vue'; import App from './App.vue'; createApp(App).mount('#app')`
+      await writeFile(entry, source)
+      const options = { root, workspace, targetFiles: await discoverTargetFiles({ root, files: [app] }) }
+      expect((await buildProjectContext(options)).projectContext.applications[0]?.rootComponentFiles).toEqual([app])
+      await writeFile(entry, source.replace('App.vue', 'view.vue'))
+      expect((await buildProjectContext(options)).projectContext.applications[0]?.rootComponentFiles).toEqual([link])
+      await writeJson(join(src, 'nested/package.json'), {})
+      const blocked = await buildProjectContext(options)
+      expect(blocked.projectContext.files).not.toContain(link)
+      expect(blocked.projectContext.issues).toContainEqual(expect.objectContaining({ code: 'entry-import-unresolved', file: entry }))
+      await rm(link)
+      await symlink(app, link)
+      expect((await buildProjectContext(options)).projectContext.applications[0]?.rootComponentFiles).toEqual([link])
+    } finally {
+      await workspace.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   test('keeps App-only and full scans on the same verified application registration', async () => {
     const root = await mkdtemp(join(tmpdir(), 'vue-doctor-context-app-'))
     await mkdir(join(root, 'src'), { recursive: true })

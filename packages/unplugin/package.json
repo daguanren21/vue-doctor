@@ -18,6 +18,10 @@
     "./options": {
       "types": "./dist/options.d.mts",
       "import": "./dist/options.mjs"
+    },
+    "./session": {
+      "types": "./dist/session.d.mts",
+      "import": "./dist/session.mjs"
     }
   },
   "peerDependencies": {
@@ -44,7 +48,7 @@
     "unplugin": "3.7.0"
   },
   "scripts": {
-    "build": "tsdown src/index.ts src/options.ts --format esm --dts",
+    "build": "tsdown src/index.ts src/options.ts src/session.ts --format esm --dts",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   }
 }
